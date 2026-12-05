@@ -1403,10 +1403,16 @@ GetShareXConfigPath() {
 
 ; Reads live off disk (never a cached AHK-side flag) so this stays correct even when the user
 ; last toggled it by hand through ShareX's own tray menu instead of this hotkey/tray item.
+; The parsed answer is reused only while the config file's change stamp is identical, so any rewrite of the file is picked up on the next call.
 GetShareXAddImageEffectsEnabled() {
+	static cachedPath := "", cachedStamp := "", cachedValue := false
 	configPath := GetShareXConfigPath()
 	if (!FileExist(configPath))
 		return false
+	; The stamp is taken before the read so a write that lands during the read leaves a stale stamp and forces a re-read next call.
+	stamp := GetFileChangeStamp(configPath)
+	if (stamp != "" && configPath == cachedPath && stamp == cachedStamp)
+		return cachedValue
 	try content := FileRead(configPath, "UTF-8")
 	catch
 		return false
@@ -1414,13 +1420,21 @@ GetShareXAddImageEffectsEnabled() {
 		return false
 	; Split-and-compare rather than a raw substring search: ShareX writes "X, Y" (space after
 	; each comma), so a naive InStr(",AddImageEffects,") would miss the space and never match.
-	if !RegExMatch(content, '"AfterCaptureJob"\s*:\s*"([^"]*)"', &m)
-		return false
-	for , f in StrSplit(m[1], ",") {
-		if (Trim(f) = "AddImageEffects")
-			return true
+	value := false
+	if RegExMatch(content, '"AfterCaptureJob"\s*:\s*"([^"]*)"', &m) {
+		for , f in StrSplit(m[1], ",") {
+			if (Trim(f) = "AddImageEffects") {
+				value := true
+				break
+			}
+		}
 	}
-	return false
+	if (stamp != "") {
+		cachedPath := configPath
+		cachedStamp := stamp
+		cachedValue := value
+	}
+	return value
 }
 
 SetShareXAddImageEffectsEnabled(enable) {
@@ -1468,27 +1482,27 @@ SetShareXAddImageEffectsEnabled(enable) {
 ; a single short wait with no escalation (the earlier bug) can silently bail out before ShareX
 ; actually finishes exiting, leaving the JSON edit and relaunch never reached at all.
 CloseShareXGracefully(sharexExe, timeoutMs := 4000) {
-	if (!ProcessExist("ShareX.exe"))
+	if (!FastProcessExist("ShareX.exe"))
 		return true ; Already not running
 
 	Run('"' sharexExe '" -ExitShareX')
 	timeoutSec := Ceil(timeoutMs / 1000)
 	ProcessWaitClose("ShareX.exe", timeoutSec)
 
-	if (ProcessExist("ShareX.exe")) {
+	if (FastProcessExist("ShareX.exe")) {
 		try RunWait("taskkill /IM ShareX.exe", , "Hide")
 		Loop 15 {
-			if (!ProcessExist("ShareX.exe"))
+			if (!FastProcessExist("ShareX.exe"))
 				break
 			Sleep(100)
 		}
-		if (ProcessExist("ShareX.exe")) {
+		if (FastProcessExist("ShareX.exe")) {
 			try RunWait("taskkill /F /IM ShareX.exe", , "Hide")
 			Sleep(300)
 		}
 	}
 	Sleep(200) ; Settle delay so the OS releases the file handle on ApplicationConfig.json
-	return !ProcessExist("ShareX.exe")
+	return !FastProcessExist("ShareX.exe")
 }
 
 ToggleShareXImageEffects() {

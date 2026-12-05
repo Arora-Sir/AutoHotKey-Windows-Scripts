@@ -832,6 +832,91 @@ IsExternalDisplayActive() {
 	return false
 }
 
+; Drop-in replacement for ProcessExist(name) in timer and loop code. The built-in call builds a Toolhelp32 snapshot, which measured about 2.2 s per call on this PC (the Windows process table is slow to enumerate here), so polling it every few seconds pinned one core.
+; Lookup order is a cached PID verified in microseconds, then a psapi scan that reads only image names, then the built-in call as the authoritative fallback (needed for processes whose image name cannot be read without elevation, such as services).
+; The built-in fallback is rate limited per name (5 s for names only it has found, 30 s for unknown names, 5 min for names the scan has found before), so an app that is not running does not cost a slow call per poll.
+; Returns the PID, or 0 when the process is not running. Same contract as ProcessExist(name).
+FastProcessExist(exeName) {
+	static cache := Map(), lastSlow := Map(), seen := Map()
+	key := StrLower(exeName)
+	pid := cache.Get(key, 0)
+	if (pid) {
+		if (FastPidMatches(pid, exeName))
+			return pid
+		cache.Delete(key)
+	}
+	pid := FastScanForExe(exeName)
+	if (pid) {
+		cache[key] := pid
+		seen[key] := "R"
+		return pid
+	}
+	; The scan cannot see processes it may not open, so an empty scan is only trusted for names the scan has found before ("R").
+	; A name only the built-in call ever found ("U", for example a service) is re-checked often, an unknown name moderately, a readable name rarely.
+	state := seen.Get(key, "")
+	interval := (state = "R") ? 300000 : (state = "U") ? 5000 : 30000
+	; A negative elapsed value means A_TickCount wrapped (every 49.7 days), so the limiter treats it as expired.
+	elapsed := A_TickCount - lastSlow.Get(key, -1000000)
+	if (elapsed >= 0 && elapsed < interval)
+		return 0
+	lastSlow[key] := A_TickCount
+	pid := ProcessExist(exeName)
+	; A name that was only ever found by the built-in call and is now absent drops back to the unknown state, so an idle service is re-checked every 30 s instead of every 5 s.
+	if (!pid && state = "U")
+		seen[key] := ""
+	if (pid) {
+		cache[key] := pid
+		; A PID the scan missed but that can be opened was only caught mid-start, so the scan can be trusted for this name next time.
+		h := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr")
+		if (h)
+			DllCall("CloseHandle", "Ptr", h)
+		seen[key] := h ? "R" : "U"
+	}
+	return pid
+}
+
+; True when the PID is still running and its image file name ends with exeName. When the process cannot be opened (access denied, for example a service) it counts as running and the earlier lookup that produced the PID is trusted.
+; ProcessExist(pid) is not used here because it falls back to the slow process snapshot for PIDs it cannot open.
+FastPidMatches(pid, exeName) {
+	static nameBuf := Buffer(2 * 1040)
+	h := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr") ; PROCESS_QUERY_LIMITED_INFORMATION
+	if (!h)
+		return A_LastError = 5 ; ERROR_ACCESS_DENIED means the PID exists, ERROR_INVALID_PARAMETER means it is gone
+	DllCall("GetExitCodeProcess", "Ptr", h, "UInt*", &code := 0)
+	size := 1040
+	ok := DllCall("QueryFullProcessImageNameW", "Ptr", h, "UInt", 0, "Ptr", nameBuf, "UInt*", &size)
+	DllCall("CloseHandle", "Ptr", h)
+	if (code != 259) ; STILL_ACTIVE, anything else is an exited process kept alive by a stray handle
+		return false
+	if (!ok)
+		return true
+	return SubStr(StrGet(nameBuf, size, "UTF-16"), -(StrLen(exeName) + 1)) = "\" exeName
+}
+
+; Scans running PIDs with psapi and returns the first one whose image file name ends with "\" exeName, or 0. Processes that cannot be opened are skipped, so callers treat 0 as "not proven absent".
+FastScanForExe(exeName) {
+	static pids := Buffer(4 * 16384), nameBuf := Buffer(2 * 1040)
+	; A full buffer means the list may be truncated, so the scan reports "not proven absent" and the caller falls back to the built-in call.
+	if (!DllCall("psapi\EnumProcesses", "Ptr", pids, "UInt", pids.Size, "UInt*", &bytes := 0) || bytes >= pids.Size)
+		return 0
+	suffix := "\" exeName
+	tail := StrLen(suffix)
+	Loop bytes // 4 {
+		pid := NumGet(pids, (A_Index - 1) * 4, "UInt")
+		if (pid = 0)
+			continue
+		h := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr")
+		if (!h)
+			continue
+		size := 1040
+		ok := DllCall("QueryFullProcessImageNameW", "Ptr", h, "UInt", 0, "Ptr", nameBuf, "UInt*", &size)
+		DllCall("CloseHandle", "Ptr", h)
+		if (ok && SubStr(StrGet(nameBuf, size, "UTF-16"), -tail) = suffix)
+			return pid
+	}
+	return 0
+}
+
 ; Queries Windows Display Engine kernel for active desktop topology ID.
 ; Returns:
 ;   1 = SDC_TOPOLOGY_INTERNAL (PC Screen Only)
@@ -909,6 +994,7 @@ RegisterTrayMenuHandler(key, handlerFunc) {
 }
 
 PublishTrayMenuManifest(itemsArray) {
+	static handlerRegistered := false, lastWritten := ""
 	SplitPath(A_ScriptFullPath, , , , &scriptNameNoExt)
 	manifestPath := A_Temp "\ahk_traymenu_" scriptNameNoExt ".txt"
 	content := ""
@@ -920,19 +1006,28 @@ PublishTrayMenuManifest(itemsArray) {
 		else
 			content .= item[1] . "|" . item[2] . "`n"
 	}
-	try {
-		f := FileOpen(manifestPath, "w", "UTF-8")
-		if (f) {
-			f.Write(content)
-			f.Close()
+	; Callers such as a 3 second status timer republish identical content, so the file is rewritten only when the content differs from the last successful write or the file has gone missing.
+	if (content !== lastWritten || !FileExist(manifestPath)) {
+		try {
+			f := FileOpen(manifestPath, "w", "UTF-8")
+			if (f) {
+				f.Write(content)
+				f.Close()
+				lastWritten := content
+			}
+		} catch {
+			try FileDelete(manifestPath)
+			FileAppend(content, manifestPath, "UTF-8")
+			lastWritten := content
 		}
-	} catch {
-		try FileDelete(manifestPath)
-		FileAppend(content, manifestPath, "UTF-8")
 	}
-	; v2: OnMessage's name-string registration mode ("HandleRemoteTrayMenuTrigger" as a string) is gone: only a real
-	; function-object reference survives. Passing the bare name below (no quotes) is the fix.
-	OnMessage(DllCall("RegisterWindowMessage", "Str", "AHK_RemoteTrayMenuTrigger_v1", "UInt"), HandleRemoteTrayMenuTrigger)
+	; The handler needs registering only once per process because OnMessage with an already registered function changes nothing.
+	if (!handlerRegistered) {
+		; v2: OnMessage's name-string registration mode ("HandleRemoteTrayMenuTrigger" as a string) is gone: only a real
+		; function-object reference survives. Passing the bare name below (no quotes) is the fix.
+		OnMessage(DllCall("RegisterWindowMessage", "Str", "AHK_RemoteTrayMenuTrigger_v1", "UInt"), HandleRemoteTrayMenuTrigger)
+		handlerRegistered := true
+	}
 }
 
 HandleRemoteTrayMenuTrigger(wParam, lParam, msg, hwnd) {
@@ -1082,7 +1177,7 @@ GetActiveBrowser() {
 	if (g_LastActiveBrowser != "" && (A_TickCount - g_LastActiveBrowserTime < 20000)) {
 		meta := GetBrowserMeta(g_LastActiveBrowser)
 		exeName := meta.exeName
-		if (exeName && ProcessExist(exeName))
+		if (exeName && FastProcessExist(exeName))
 			return g_LastActiveBrowser
 	}
 
@@ -1128,9 +1223,9 @@ GetTopBrowserFromZOrder() {
 
 GetRunningBrowsers() {
 	running := []
-	if ProcessExist("brave.exe")
+	if FastProcessExist("brave.exe")
 		running.Push("Brave")
-	if ProcessExist("chrome.exe")
+	if FastProcessExist("chrome.exe")
 		running.Push("Chrome")
 	return running
 }
@@ -1183,7 +1278,7 @@ CloseBrowserGracefully(browserName, timeoutMs := 3000) {
 	if (!exeName)
 		return false
 
-	if (!ProcessExist(exeName))
+	if (!FastProcessExist(exeName))
 		return true ; Already not running
 
 	; Send WM_CLOSE to all top-level windows of this browser to flush session tabs
@@ -1195,15 +1290,15 @@ CloseBrowserGracefully(browserName, timeoutMs := 3000) {
 	WinWaitClose("ahk_exe " exeName, , timeoutSec)
 
 	; Terminate lingering background tray watcher processes to release Local State file locks
-	if (ProcessExist(exeName)) {
+	if (FastProcessExist(exeName)) {
 		try RunWait('taskkill /IM ' exeName, , "Hide")
 		Loop 15 {
-			if (!ProcessExist(exeName))
+			if (!FastProcessExist(exeName))
 				break
 			Sleep(100)
 		}
 		; Force terminate if still lingering to guarantee file lock release
-		if (ProcessExist(exeName)) {
+		if (FastProcessExist(exeName)) {
 			try RunWait('taskkill /F /IM ' exeName, , "Hide")
 			Sleep(300)
 		}
@@ -1212,11 +1307,27 @@ CloseBrowserGracefully(browserName, timeoutMs := 3000) {
 	return true
 }
 
+; Returns a string that changes whenever the file is replaced or rewritten, built from the creation time, the last write time (both 100 ns FILETIME ticks) and the size. Returns "" when the file cannot be queried.
+; Callers use it as a cache key for parsed file contents. FileGetTime is not used because it only has 1 second resolution.
+GetFileChangeStamp(path) {
+	static data := Buffer(36, 0)
+	if (!DllCall("GetFileAttributesExW", "WStr", path, "Int", 0, "Ptr", data)) ; GetFileExInfoStandard
+		return ""
+	return NumGet(data, 4, "UInt64") ":" NumGet(data, 20, "UInt64") ":" NumGet(data, 28, "UInt") ":" NumGet(data, 32, "UInt")
+}
+
 GetBrowserHardwareAcceleration(browserName) {
+	; The Local State file is tens of KB and this is polled by a timer, so the parsed answer is cached per path and reused until the file's change stamp differs.
+	static cache := Map()
 	meta := GetBrowserMeta(browserName)
 	localStatePath := meta.localStatePath
 	if (!localStatePath || !FileExist(localStatePath))
 		return true
+
+	; The stamp is taken before the read so a write that lands during the read leaves a stale stamp and forces a re-read next call.
+	stamp := GetFileChangeStamp(localStatePath)
+	if (stamp != "" && cache.Has(localStatePath) && cache[localStatePath].stamp == stamp)
+		return cache[localStatePath].value
 
 	try content := FileRead(localStatePath, "UTF-8")
 	catch
@@ -1224,10 +1335,10 @@ GetBrowserHardwareAcceleration(browserName) {
 	if (!content)
 		return true
 
-	if RegExMatch(content, '"hardware_acceleration_mode"\s*:\s*\{\s*"enabled"\s*:\s*false\s*\}')
-		return false
-
-	return true
+	value := !RegExMatch(content, '"hardware_acceleration_mode"\s*:\s*\{\s*"enabled"\s*:\s*false\s*\}')
+	if (stamp != "")
+		cache[localStatePath] := {stamp: stamp, value: value}
+	return value
 }
 
 SetBrowserHardwareAcceleration(browserName, enable) {
@@ -1362,14 +1473,36 @@ RestoreSimpleStickyNotesPositions(delayMs := 0) {
 ;   to ensure meetings in Zoom, Teams, Discord, and browsers are all muted together.
 ;: Reuses ShowBottomRightBadge() for DPI-scaled on-screen HUD feedback.
 
+; Polled by a 1.5 second timer, so one IMMDeviceEnumerator is kept between calls instead of creating a new COM object every time.
+; The enumerator resolves the default capture endpoint on every call, so a changed default device is still seen.
+; Any failure with the kept enumerator (audio service restart, no microphone) drops it and retries once with a fresh one, which is exactly the old per-call behavior.
+; The fresh enumerator is kept only after a successful read, so a machine without a microphone costs one new object per call as before.
 GetMicrophoneMute() {
 	static CLSID_MMDeviceEnumerator := "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
 	static IID_IMMDeviceEnumerator := "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
-	static IID_IAudioEndpointVolume := "{5CDF2C82-841E-4546-9722-0CF74078229A}"
+	static keptEnumerator := 0
+
+	if (keptEnumerator) {
+		try result := ReadMicrophoneMuteFrom(keptEnumerator)
+		catch
+			result := -1
+		if (result != -1)
+			return result
+		keptEnumerator := 0
+	}
 
 	enumerator := ComObject(CLSID_MMDeviceEnumerator, IID_IMMDeviceEnumerator)
 	if (!enumerator)
 		return -1
+	result := ReadMicrophoneMuteFrom(enumerator)
+	if (result != -1)
+		keptEnumerator := enumerator
+	return result
+}
+
+; Reads the mute flag of the default capture endpoint through the given IMMDeviceEnumerator. Returns 1 or 0, or -1 when no endpoint could be read.
+ReadMicrophoneMuteFrom(enumerator) {
+	static IID_IAudioEndpointVolume := "{5CDF2C82-841E-4546-9722-0CF74078229A}"
 
 	device := 0
 	; Try eConsole (0) first, fallback to eCommunications (2)

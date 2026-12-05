@@ -17,7 +17,7 @@ DetectHiddenWindows(true)
 
 ; Generic multi-app watchdog.
 ; Polls every CheckIntervalMs and relaunches any app configured in WATCHDOG_APPS (defined in LocalPaths.ahk, gitignored: keeps personal folder paths out of git) that isn't currently running.
-; One always-running process cheaply polls all configured apps via ProcessExist, instead of one blocking ProcessWaitClose sub-process per app (the latter would require N instances of this same script file, which collides both with #SingleInstance's path-only dedup and with StartupScript.ahk's own WinClose dedup, so it isn't a clean fit here).
+; One always-running process polls all configured apps via FastProcessExist (SharedHelpers.ahk), because the built-in ProcessExist(name) took about 2 s per call on this PC and kept the loop near 100% busy. This is used instead of one blocking ProcessWaitClose sub-process per app (the latter would require N instances of this same script file, which collides both with #SingleInstance's path-only dedup and with StartupScript.ahk's own WinClose dedup, so it isn't a clean fit here).
 ; Lower CheckIntervalMs instead of switching designs if faster reaction is ever needed.
 ;
 ; Loop+Sleep rather than SetTimer deliberately: a SetTimer-based version does not stay resident reliably for a script this minimal (the process exits right after auto-execute completes, before the timer ever fires).
@@ -54,18 +54,18 @@ if !IsObject(WATCHDOG_APPS)
     WATCHDOG_APPS := [] ; no LocalPaths.ahk / nothing configured -> idle, watches nothing
 
 TrafficMonitorHungCount := 0
-LastExplorerPid := ProcessExist("explorer.exe")
+LastExplorerPid := FastProcessExist("explorer.exe")
 
 Loop
 {
     if (g_IsWatchdogSessionEnding)
         break
 
-    currentExplorerPid := ProcessExist("explorer.exe")
+    currentExplorerPid := FastProcessExist("explorer.exe")
     if (LastExplorerPid && currentExplorerPid && currentExplorerPid != LastExplorerPid)
     {
         LastExplorerPid := currentExplorerPid
-        if ProcessExist("olk.exe") {
+        if FastProcessExist("olk.exe") {
             try RunWait('cmd.exe /c taskkill /F /T /IM olk.exe', , "Hide")
             Sleep(800)
         }
@@ -88,7 +88,7 @@ Loop
         if !(app.name && app.path) ; skip malformed entries instead of erroring on blank Run
             continue
         appName := app.name
-        pid := ProcessExist(appName)
+        pid := FastProcessExist(appName)
         if !pid
         {
             cmd := app.path

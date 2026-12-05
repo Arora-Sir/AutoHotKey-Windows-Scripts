@@ -26,26 +26,9 @@ DetectHiddenWindows(true)
 ;   Sefirah: reconnects after sleep/wake and keeps SEFIRAH_PRIORITY_TARGET as the active device whenever it's reachable
 ;   (WSL ext4 Backup SSD auto-mount/eject now lives entirely in AllScripts/Ext4SsdManager.ahk)
 
-; Auto-start Tailscale's tray app in the same burst as the other scripts, deterministically, instead of racing 14+ other Startup-folder apps through Explorer with no ordering guarantee.
-; tailscaled itself (the actual VPN backend CopyClip depends on) is a Windows service and starts independently of this either way: this only affects how soon the tray icon shows up.
-; Guarded so a plain AHK reload doesn't relaunch an already-running copy.
-if (!ProcessExist("tailscale-ipn.exe") && PATH_TAILSCALE_IPN_EXE && FileExist(PATH_TAILSCALE_IPN_EXE))
-    Run(PATH_TAILSCALE_IPN_EXE)
-
-; Auto-start Google Drive in the same burst, silently.
-; Its own native Run-key entry keeps getting toggled off in Task Manager's Startup Apps behind our backs (found disabled twice now), so this no longer depends on that staying on.
-; GoogleDrivePath (LocalPaths.ahk) is the exact same registry-resolved, --startup_mode-flagged command the Run key itself uses, self-healing against Drive version bumps: launching it here just stops relying on a Windows toggle that doesn't reliably stay where we leave it.
-; Guarded the same way as Tailscale above, so a plain AHK reload doesn't relaunch an already-running copy.
-if (!ProcessExist("GoogleDriveFS.exe") && GoogleDrivePath)
-    Run(GoogleDrivePath, , "Hide")
-
-; Auto-start / reload GravityBridge Proxy Server & CopyClip.
-; Named per-project so Task Manager's Name column shows "CopyClip_Python.exe" / "GravityBridge_Python.exe" instead of an anonymous "pythonw.exe" you can't tell apart.
-; ForceRestart=true here on purpose: this call only runs at boot or when you hit the global reload hotkey, both are moments you'd want an edited proxy.py/copyclip.py picked up, so it always kills and relaunches rather than skipping an already-healthy instance.
-RestartNamedPythonServer("GravityBridge", PATH_GRAVITY_BRIDGE "\proxy.py",,, true)
-RestartNamedPythonServer("CopyClip", PATH_COPYCLIP "\windows_app\tray.py",,, true) ; Can also use "Safirah"
-if (IsSet(PATH_ISSUE_WATCHER) && PATH_ISSUE_WATCHER && FileExist(PATH_ISSUE_WATCHER))
-    RestartNamedPythonServer("IssueWatcher", PATH_ISSUE_WATCHER,,, true)
+; The four boot launches (Tailscale tray, Google Drive, GravityBridge, CopyClip) live in Background_BootLaunchers() further down.
+; They run from a one-shot timer registered at the very end of the auto-execute section, so the OnMessage hooks and the poll and reaper timers below are all registered before any launcher can spend time.
+; NOTE: IssueWatcher starts from the non-elevated "Claude Issue Watcher" scheduled task, never from this elevated fleet.
 
 ; =============================================================================
 ; SEFIRAH: Phone Link Alternative (Sleep Auto-Reconnect + Phone Priority)
@@ -100,6 +83,7 @@ Background_HaltTimers() {
     SetTimer(WatchSkillsLock, 0)
     SetTimer(Sefirah_DoReconnect, 0)
     SetTimer(ChromeGhostReaperTick, 0)
+    SetTimer(Background_BootLaunchers, 0)
 }
 
 ; Independent of laptop sleep/wake: catches the priority device (phone) reconnecting for any other reason (e.g. it left/rejoined Wi-Fi on its own, with the laptop never sleeping at all).
@@ -127,7 +111,35 @@ global g_SkillsAutoWatcherShowBadge := true
 global g_GhostCandidateCount := 0
 global g_GhostReaperShowBadge := true
 SetTimer(ChromeGhostReaperTick, 60000)
+
+; Run the boot launchers last, after every hook and timer above is registered.
+; The negative period makes this a one-shot that fires as soon as the auto-execute section returns.
+SetTimer(Background_BootLaunchers, -1)
 return ; End of auto-execute section
+
+; Boot-time launches, in the original order: Tailscale tray, Google Drive, GravityBridge, CopyClip.
+Background_BootLaunchers() {
+    global PATH_TAILSCALE_IPN_EXE, GoogleDrivePath, PATH_GRAVITY_BRIDGE, PATH_COPYCLIP
+
+    ; Auto-start Tailscale's tray app in the same burst as the other scripts, deterministically, instead of racing 14+ other Startup-folder apps through Explorer with no ordering guarantee.
+    ; tailscaled itself (the actual VPN backend CopyClip depends on) is a Windows service and starts independently of this either way: this only affects how soon the tray icon shows up.
+    ; Guarded so a plain AHK reload doesn't relaunch an already-running copy.
+    if (!FastProcessExist("tailscale-ipn.exe") && PATH_TAILSCALE_IPN_EXE && FileExist(PATH_TAILSCALE_IPN_EXE))
+        Run(PATH_TAILSCALE_IPN_EXE)
+
+    ; Auto-start Google Drive in the same burst, silently.
+    ; Its own native Run-key entry keeps getting toggled off in Task Manager's Startup Apps behind our backs (found disabled twice now), so this no longer depends on that staying on.
+    ; GoogleDrivePath (LocalPaths.ahk) is the exact same registry-resolved, --startup_mode-flagged command the Run key itself uses, self-healing against Drive version bumps: launching it here just stops relying on a Windows toggle that doesn't reliably stay where we leave it.
+    ; Guarded the same way as Tailscale above, so a plain AHK reload doesn't relaunch an already-running copy.
+    if (!FastProcessExist("GoogleDriveFS.exe") && GoogleDrivePath)
+        Run(GoogleDrivePath, , "Hide")
+
+    ; Auto-start / reload GravityBridge Proxy Server & CopyClip.
+    ; Named per-project so Task Manager's Name column shows "CopyClip_Python.exe" / "GravityBridge_Python.exe" instead of an anonymous "pythonw.exe" you can't tell apart.
+    ; ForceRestart=true here on purpose: this call only runs at boot or when you hit the global reload hotkey, both are moments you'd want an edited proxy.py/copyclip.py picked up, so it always kills and relaunches rather than skipping an already-healthy instance.
+    RestartNamedPythonServer("GravityBridge", PATH_GRAVITY_BRIDGE "\proxy.py",,, true)
+    RestartNamedPythonServer("CopyClip", PATH_COPYCLIP "\windows_app\tray.py",,, true) ; Can also use "Safirah"
+}
 
 ; WM_POWERBROADCAST handler: must stay lightweight; called on the AHK message pump.
 ;   wParam 18 (0x12) = PBT_APMRESUMEAUTOMATIC  (any system wake, incl. Modern Standby)
@@ -172,9 +184,13 @@ Sefirah_DoReconnect() {
 ; Cheap reachability probe for one target.
 ; Reuses the same "connect, then run a second adb command" skeleton as the CONNECT intent below, but chained with `get-state` instead.
 ; Its exit code (the RunWait return value, propagated through cmd's && chain) is 0 iff the target is actually connected, which is a more reliable signal across adb versions than matching on adb connect's own printed text.
-Sefirah_IsReachable(target) {
+; probeFirst=true adds a bounded TCP connect probe in front of the adb chain, used only by the 30 s poll: an unreachable phone then costs at most the probe timeout instead of adb's own much longer connect timeout, and adb still makes the final decision whenever the port answers.
+; The wake reconnect path keeps probeFirst=false so its behaviour and ordering are unchanged.
+Sefirah_IsReachable(target, probeFirst := false) {
     global PATH_ADB_EXE, g_IsSessionEnding
     if (g_IsSessionEnding || !PATH_ADB_EXE || !target)
+        return false
+    if (probeFirst && Sefirah_TcpProbe(target) = 0)
         return false
     ; v2: A_ComSpec replaces v1's bare ComSpec: the legacy env-var-as-global no longer exists in v2,
     ; and referencing the bare name hangs the interpreter at PARSE time (confirmed empirically this
@@ -185,6 +201,58 @@ Sefirah_IsReachable(target) {
     ; cmd.exe's legacy quote-stripping mangles the two inner quoted segments into an unresolvable path
     ; (Migration-Notes.md 18.x: found live, this call always failed regardless of actual reachability).
     return (RunWait(A_ComSpec ' /c ""' PATH_ADB_EXE '" connect ' target ' && "' PATH_ADB_EXE '" -s ' target ' get-state"', , "Hide") = 0)
+}
+
+; Bounded TCP connect probe for an "ip:port" target, with the port defaulting to 5555 exactly like adb does.
+; Returns 1 when the port accepts the connection, 0 when it is refused or silent for timeoutMs, and -1 when no decision is possible (not a dotted IPv4 literal, or Winsock unavailable), in which case the caller simply runs adb as before.
+; The connect is non-blocking and polled every 25 ms through Sleep, so hotkeys, OnMessage handlers and other timers keep running while it waits.
+Sefirah_TcpProbe(target, timeoutMs := 5000) {
+    global g_IsSessionEnding
+    static wsaData := Buffer(408, 0), wsaState := 0
+    if (!RegExMatch(target, "^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?$", &m))
+        return -1
+    port := (m[5] != "") ? Integer(m[5]) : 5555
+    if (m[1] > 255 || m[2] > 255 || m[3] > 255 || m[4] > 255 || port < 1 || port > 65535)
+        return -1
+    if (wsaState = 0)
+        wsaState := (DllCall("ws2_32\WSAStartup", "UShort", 0x0202, "Ptr", wsaData, "Int") = 0) ? 1 : -1
+    if (wsaState != 1)
+        return -1
+
+    s := DllCall("ws2_32\socket", "Int", 2, "Int", 1, "Int", 6, "Ptr") ; AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if (s = -1)
+        return -1
+    result := 0
+    try {
+        DllCall("ws2_32\ioctlsocket", "Ptr", s, "UInt", 0x8004667E, "UInt*", &nonBlocking := 1) ; FIONBIO: non-blocking
+        sa := Buffer(16, 0)
+        NumPut("UShort", 2, sa, 0)
+        NumPut("UShort", ((port & 0xFF) << 8) | (port >> 8), sa, 2)
+        NumPut("UChar", m[1], "UChar", m[2], "UChar", m[3], "UChar", m[4], sa, 4)
+        rc := DllCall("ws2_32\connect", "Ptr", s, "Ptr", sa, "Int", 16, "Int")
+        if (rc = 0)
+            result := 1
+        else if (DllCall("ws2_32\WSAGetLastError", "Int") = 10035) { ; WSAEWOULDBLOCK: connect is in progress
+            pfd := Buffer(16, 0)
+            NumPut("Ptr", s, pfd, 0)
+            NumPut("Short", 0x0010, pfd, 8) ; POLLWRNORM: signals a completed connect
+            deadline := A_TickCount + timeoutMs
+            while (!g_IsSessionEnding && A_TickCount < deadline) {
+                n := DllCall("ws2_32\WSAPoll", "Ptr", pfd, "UInt", 1, "Int", 0, "Int")
+                if (n > 0) {
+                    revents := NumGet(pfd, 10, "Short")
+                    if (revents & 0x0010) {
+                        DllCall("ws2_32\getsockopt", "Ptr", s, "Int", 0xFFFF, "Int", 0x1007, "Int*", &soErr := -1, "Int*", &optLen := 4) ; SOL_SOCKET, SO_ERROR
+                        result := (soErr = 0) ? 1 : 0
+                    }
+                    break ; an error or hang-up bit means the connect failed, result stays 0
+                }
+                Sleep(25)
+            }
+        }
+    }
+    DllCall("ws2_32\closesocket", "Ptr", s)
+    return result
 }
 
 ; Fires the foreground-service CONNECT intent alone: this is what Sefirah's NetworkService treats as a fresh authentication, and therefore an ActiveDevice claim.
@@ -206,7 +274,7 @@ Sefirah_PollPriorityTarget() {
     global SEFIRAH_PRIORITY_TARGET, SefirahPriorityWasReachable, g_IsSessionEnding
     if (g_IsSessionEnding || !SEFIRAH_PRIORITY_TARGET)
         return
-    isReachable := Sefirah_IsReachable(SEFIRAH_PRIORITY_TARGET)
+    isReachable := Sefirah_IsReachable(SEFIRAH_PRIORITY_TARGET, true)   ; TCP probe first so an unreachable phone cannot freeze this thread for adb's connect timeout
     if (g_IsSessionEnding)
         return
     if (isReachable && !SefirahPriorityWasReachable)
@@ -250,7 +318,7 @@ Sefirah_ClaimFallback() {
 ;
 ; The copy is cached under AllScripts\PythonExes\ and only made once; it is not auto-refreshed on a Python upgrade. Delete that folder (or a project's one *_Python.exe) to force a fresh copy on the next call.
 ;
-; Self-guards against redundant restarts (see the WMI check below), which is also what makes it safe to reuse from Watchdog.ahk's WATCHDOG_APPS for mid-session crash recovery, not just this file's one-shot boot-time calls above.
+; Self-guards against redundant restarts (see the process scan below), which is also what makes it safe to reuse from Watchdog.ahk's WATCHDOG_APPS for mid-session crash recovery, not just this file's one-shot boot-time calls above.
 ;
 ; ForceRestart (default false) skips that self-guard and always kills+relaunches, even if a single healthy instance is already running.
 ; The boot/reload calls above pass true, since that's exactly when you want an edited .py file picked up; leave it false anywhere else, a mid-session caller has no reason to disrupt an already-healthy server.
@@ -282,35 +350,120 @@ RestartNamedPythonServer(ProjectName, ScriptPath, WorkingDir:="", PythonExe:="",
     ; Skip the kill+relaunch entirely when a single, correctly-named instance is already running and no stray/duplicate process exists.
     ; Killing and relaunching an already-healthy daemon here serves no purpose except interrupting it: for CopyClip specifically, that resets its in-memory "have I seen this device before" state and makes it silently drop the next clip as an unsynced baseline instead of syncing it (see bugs/ in the CopyClip repo, restart-drops-baseline).
     ; Restart is still correct, and happens below exactly as before, whenever this ISN'T true: nothing running yet, a stray duplicate under a different name exists, or somehow more than one correctly-named instance is running.
-    NamedCount := 0, StrayCount := 0
-    CountQuery := "SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE Name = '" NamedExeName "' OR Name LIKE 'python%'"
-    try {
-        for proc in ComObjGet("winmgmts:").ExecQuery(CountQuery)
-        {
-            if (proc.Name = NamedExeName)
-                NamedCount++
-            else if InStr(proc.CommandLine, FileName)
-                StrayCount++
-        }
-    }
-    if (NamedCount = 1 && StrayCount = 0 && !ForceRestart)
+    ; One scan answers both questions (how many named and stray instances exist, and which PIDs to kill), so the count and the kill list can never disagree and no second scan is needed.
+    ; The scan is native (psapi plus the process command line), takes well under a second, and falls back to the old WMI query only when it cannot read a python command line. That WMI query measured about 55 s on this PC.
+    Procs := BgScanServerProcesses(NamedExeName, FileName)
+    if (!IsObject(Procs))
+        Procs := BgWmiServerProcesses(NamedExeName, FileName)
+    if (Procs.Named = 1 && Procs.Stray = 0 && !ForceRestart)
         return true
 
     ; Kill any existing instance of this script, however it was launched. Two match rules, either one is enough:
     ;   1. Name = the renamed exe: catches a previous run under this same named scheme.
     ;   2. A generic 'python%' process whose CommandLine names this exact script file: catches anything still running under the OLD generic pythonw.exe name (this migration's own leftover), and any other way this script might get launched (Desktop shortcut, a bare "python script.py", etc.: see bugs/BUG-003 in the CopyClip repo for why relying on only one launch path here is exactly how a duplicate daemon slips in).
     ;   Rule 1 alone would miss anything not already launched by this function, which is precisely the gap that let a stray old pythonw.exe survive a reload during testing and run alongside the new one.
-    KillQuery := "SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE Name = '" NamedExeName "' OR Name LIKE 'python%'"
-    try {
-        for proc in ComObjGet("winmgmts:").ExecQuery(KillQuery)
-            if (proc.Name = NamedExeName) || InStr(proc.CommandLine, FileName)
-                ProcessClose(proc.ProcessId)
-    }
+    ; Both scan helpers apply exactly these two rules when they build Procs.Kill.
+    for pid in Procs.Kill
+        try ProcessClose(pid)
     Sleep(200)
 
     ; Launch silently: the renamed pythonw.exe copy never creates a console window either
     Run('"' NamedExePath '" "' ScriptPath '"', WorkingDir, "Hide")
     return true
+}
+
+; Native replacement for the WMI process query: returns {Named, Stray, Kill} or "" when the native path cannot give a complete answer, and the caller then uses BgWmiServerProcesses.
+;   Named = count of processes whose image file name equals NamedExeName.
+;   Stray = count of other processes whose image name starts with "python" and whose command line contains FileName.
+;   Kill = PIDs of both groups.
+; Enumerates PIDs with psapi, reads image names with QueryFullProcessImageNameW, and reads a command line only for python* PIDs. A process that cannot be opened is skipped, because it cannot be named or killed from here either.
+BgScanServerProcesses(NamedExeName, FileName) {
+    static pids := Buffer(4 * 16384), nameBuf := Buffer(2 * 1040)
+    if (!DllCall("psapi\EnumProcesses", "Ptr", pids, "UInt", pids.Size, "UInt*", &bytes := 0) || bytes >= pids.Size)
+        return ""
+    Result := {Named: 0, Stray: 0, Kill: []}
+    Loop bytes // 4 {
+        pid := NumGet(pids, (A_Index - 1) * 4, "UInt")
+        if (pid = 0)
+            continue
+        h := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr") ; PROCESS_QUERY_LIMITED_INFORMATION
+        if (!h)
+            continue
+        size := 1040
+        ok := DllCall("QueryFullProcessImageNameW", "Ptr", h, "UInt", 0, "Ptr", nameBuf, "UInt*", &size)
+        if (!ok) {
+            DllCall("CloseHandle", "Ptr", h)
+            continue
+        }
+        imagePath := StrGet(nameBuf, size, "UTF-16")
+        baseName := SubStr(imagePath, InStr(imagePath, "\", , -1) + 1)
+        if (baseName = NamedExeName) {
+            DllCall("CloseHandle", "Ptr", h)
+            Result.Named++
+            Result.Kill.Push(pid)
+            continue
+        }
+        if (SubStr(baseName, 1, 6) != "python") {
+            DllCall("CloseHandle", "Ptr", h)
+            continue
+        }
+        gotCmd := BgReadProcessCommandLine(h, &cmdLine)
+        if (!gotCmd) {
+            ; A python process that exited between the enumeration and this read is simply gone, anything else means the native answer is incomplete.
+            DllCall("GetExitCodeProcess", "Ptr", h, "UInt*", &code := 0)
+            DllCall("CloseHandle", "Ptr", h)
+            if (code = 259)
+                return ""
+            continue
+        }
+        DllCall("CloseHandle", "Ptr", h)
+        if (InStr(cmdLine, FileName)) {
+            Result.Stray++
+            Result.Kill.Push(pid)
+        }
+    }
+    return Result
+}
+
+; Reads the full command line of an open process through NtQueryInformationProcess class 60 (ProcessCommandLineInformation, Windows 8.1 and later), which needs only PROCESS_QUERY_LIMITED_INFORMATION.
+; The buffer holds a UNICODE_STRING header followed by the text it points to. Returns true and sets cmdLine on success.
+BgReadProcessCommandLine(hProc, &cmdLine) {
+    cmdLine := ""
+    size := 4096
+    Loop 2 {
+        buf := Buffer(size, 0)
+        status := DllCall("ntdll\NtQueryInformationProcess", "Ptr", hProc, "UInt", 60, "Ptr", buf, "UInt", size, "UInt*", &need := 0, "UInt")
+        if (status = 0) {
+            len := NumGet(buf, 0, "UShort")
+            if (len)
+                cmdLine := StrGet(NumGet(buf, A_PtrSize = 8 ? 8 : 4, "Ptr"), len // 2, "UTF-16")
+            return true
+        }
+        ; 0xC0000004 is STATUS_INFO_LENGTH_MISMATCH and need then holds the required size.
+        if (status != 0xC0000004 || need <= size)
+            return false
+        size := need
+    }
+    return false
+}
+
+; Original WMI based process query, kept as the fallback for BgScanServerProcesses. One query answers both the count and the kill list. Slow on this PC (about 55 s) but complete.
+BgWmiServerProcesses(NamedExeName, FileName) {
+    Result := {Named: 0, Stray: 0, Kill: []}
+    Query := "SELECT ProcessId,Name,CommandLine FROM Win32_Process WHERE Name = '" NamedExeName "' OR Name LIKE 'python%'"
+    try {
+        for proc in ComObjGet("winmgmts:").ExecQuery(Query)
+        {
+            if (proc.Name = NamedExeName) {
+                Result.Named++
+                Result.Kill.Push(proc.ProcessId)
+            } else if InStr(proc.CommandLine, FileName) {
+                Result.Stray++
+                Result.Kill.Push(proc.ProcessId)
+            }
+        }
+    }
+    return Result
 }
 
 ; =============================================================================
@@ -438,7 +591,7 @@ ChromeGhostReaperTick() {
     if (g_IsSessionEnding)
         return
 
-    if (!ProcessExist("chrome.exe")) {
+    if (!FastProcessExist("chrome.exe")) {
         g_GhostCandidateCount := 0
         return
     }
@@ -453,7 +606,7 @@ ChromeGhostReaperTick() {
         return
     }
 
-    if (!ProcessExist("node.exe")) {
+    if (!FastProcessExist("node.exe")) {
         g_GhostCandidateCount := 0
         return
     }
