@@ -44,7 +44,12 @@ WATCHDOG_APPS := [ {name: "TrafficMonitor.exe", path: "D:\Path\To\TrafficMonitor
 				 , {name: "Fences.exe",        path: '"C:\Program Files (x86)\Stardock\Fences\Fences.exe" /startup'}
 				 , {name: "GravityBridge_Python.exe", path: '"D:\Path\To\Your\AllScripts\PythonExes\GravityBridge_Python.exe" "D:\Path\To\Your\Gravity-Bridge\proxy.py"'}
 				 , {name: "CopyClip_Python.exe",      path: '"D:\Path\To\Your\AllScripts\PythonExes\CopyClip_Python.exe" "D:\Path\To\Your\CopyClip\copyclip.py"'}
+				 , {name: "QuickLook.exe",            path: '"C:\Windows\explorer.exe" shell:AppsFolder\YourPublisher.QuickLook_xxxxxxxxxxxxx!Main'}
 				 , {name: "olk.exe",                  path: A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk"} ]
+
+; Scheduled tasks Watchdog runs after Explorer restarts (a crash drops tray icons and hooks of apps that do not re-register on TaskbarCreated).
+; Leave the array empty if you have none. Example: an app that needs a close and reopen to attach its hook.
+EXPLORER_RESTART_TASKS := ["\YourTaskFolder\YourScheduledTaskName"]
 
 ; SunshineDisplayWatchdog: Sunshine scripts directory & streaming clients' Tailscale IPs
 ; (force normal mouse speed if every listed client drops offline while fast mode is active)

@@ -53,20 +53,34 @@ Watchdog_OnExit(ExitReason, ExitCode) {
 if !IsObject(WATCHDOG_APPS)
     WATCHDOG_APPS := [] ; no LocalPaths.ahk / nothing configured -> idle, watches nothing
 
+; PID of the Explorer process that owns the desktop shell. A second explorer.exe (a separate-process folder window) must never be mistaken for it.
+ShellExplorerPid() {
+    hwnd := DllCall("GetShellWindow", "Ptr")
+    if (!hwnd)
+        return 0
+    DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid := 0)
+    return pid
+}
+
 TrafficMonitorHungCount := 0
-LastExplorerPid := FastProcessExist("explorer.exe")
+LastExplorerPid := ShellExplorerPid()
 
 Loop
 {
     if (g_IsWatchdogSessionEnding)
         break
 
-    currentExplorerPid := FastProcessExist("explorer.exe")
+    currentExplorerPid := ShellExplorerPid()
     if (LastExplorerPid && currentExplorerPid && currentExplorerPid != LastExplorerPid)
     {
         LastExplorerPid := currentExplorerPid
         ; Graceful recycle with a cooldown, never a forced kill while Outlook is starting up (see RecycleOutlookGracefully).
         RecycleOutlookGracefully()
+        ; Apps that lose their tray icon or hook on an Explorer crash are re-armed through their own scheduled task.
+        if (IsSet(EXPLORER_RESTART_TASKS) && IsObject(EXPLORER_RESTART_TASKS)) {
+            for taskName in EXPLORER_RESTART_TASKS
+                try Run('schtasks.exe /run /tn "' taskName '"', , "Hide")
+        }
     }
     else if (currentExplorerPid)
     {
