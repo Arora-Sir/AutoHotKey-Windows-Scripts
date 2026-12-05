@@ -75,6 +75,11 @@ if (Test-Path $lockFile) {
 }
 Set-Content -Path $lockFile -Value (Get-Date).ToString() -Force -ErrorAction SilentlyContinue
 
+# Refreshes the lock mtime so a slow attach (up to about 40 s) is never mistaken for a stale lock by a second invocation (stale threshold is 12 s).
+function Update-MountLock {
+    try { (Get-Item $lockFile -ErrorAction Stop).LastWriteTime = Get-Date } catch {}
+}
+
 # Clear manual ejection flag if present (resumes automatic lifecycle)
 $flagFile = [System.IO.Path]::Combine($env:TEMP, 'pixel_ssd_ejected.flag')
 if (Test-Path $flagFile) {
@@ -287,6 +292,7 @@ try {
                 $schtaskRan = $true
                 for ($i = 0; $i -lt 24; $i++) {
                     Start-Sleep -Milliseconds 500
+                    Update-MountLock
                     $chkLines = wsl -d $distro -e lsblk -b -nlo KNAME,TYPE,FSTYPE,SIZE,MOUNTPOINTS 2>$null
                     foreach ($line in $chkLines) {
                         $cols = -split $line.Trim()
@@ -360,6 +366,7 @@ try {
     }
 
     # ---- 5. Mount partition inside WSL & start Samba ------------------
+    Update-MountLock
     Log-Mount "Running WSL mount helper script (/usr/local/bin/mount_pixel_ssd.sh)..." "INFO"
     wsl -d $distro -u root -e /usr/local/bin/mount_pixel_ssd.sh 2>&1 | Out-Null
 

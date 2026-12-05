@@ -50,7 +50,7 @@ $testScript = Join-Path $RepoRoot "AllScripts\Tests\Test_SunshineWatchdog.ahk"
 if (Test-Path $testScript) {
     $testProc = Start-Process -FilePath $ahkExe -ArgumentList "`"$testScript`"" -Wait -PassThru -NoNewWindow
     if ($testProc.ExitCode -eq 0) {
-        Write-Host "  PASS: Test_SunshineWatchdog.ahk (All 15 test cases passed)" -ForegroundColor Green
+        Write-Host "  PASS: Test_SunshineWatchdog.ahk (all test cases passed)" -ForegroundColor Green
     } else {
         Write-Host "  FAIL: Test_SunshineWatchdog.ahk failed (Exit code: $($testProc.ExitCode))" -ForegroundColor Red
         $Passed = $false
