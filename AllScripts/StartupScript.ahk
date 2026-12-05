@@ -30,6 +30,9 @@ SendMode("Input") ; Recommended for new scripts due to its superior speed and re
 SetWorkingDir(A_ScriptDir) ; Ensures a consistent starting directory.
 #SingleInstance force ; Ensures that only the last executed instance of script is running
 DetectHiddenWindows(true)
+; First line of the diagnostic log (see StartupLog below), written before anything that could block or throw.
+; The "restart=" field is 1 when this process was started by Reload(), which is the case ReloadAll depends on.
+StartupLog("MASTER START pid=" DllCall("GetCurrentProcessId") " compiled=" A_IsCompiled " admin=" A_IsAdmin " restart=" (InStr(DllCall("GetCommandLine", "Str"), "/restart") ? 1 : 0))
 ; Set master tray icon early to prevent showing the default AutoHotkey icon during child startup.
 if FileExist(A_ScriptDir "\..\StartupScript.ico")
 	TraySetIcon(A_ScriptDir "\..\StartupScript.ico")
@@ -173,28 +176,41 @@ for index, fileEntry in Files {
 }
 
 ; Run All the Scripts with Status true, Keep Their Pid
+; Each launch is wrapped in try so one failing child can never abort the loop and leave the rest of the fleet unlaunched.
+StartupLog("LAUNCH LOOP begin count=" Scripts.Count)
+launchLoopStart := A_TickCount
 for scriptName, script in Scripts {
 	if !script.Status
 		continue
-	; Terminate any existing instance running this script path before spawning.
-	; v2: WinClose() against a non-existent window hangs indefinitely in this environment (Migration-Notes.md
-	; section 18.6): resolved by guarding with WinExist() first, confirmed to return instantly (falsy) against a
-	; non-existent target rather than hanging. Each child's own #SingleInstance force remains the backstop against
-	; a genuine duplicate either way.
-	DetectHiddenWindows(true)
-	SetTitleMatchMode(2)
-	if WinExist(script.Path " ahk_class AutoHotkey")
-		try WinClose(script.Path " ahk_class AutoHotkey")
+	pid := 0
+	launchError := ""
+	try {
+		; Terminate any existing instance running this script path before spawning.
+		; v2: WinClose() against a non-existent window hangs indefinitely in this environment (Migration-Notes.md
+		; section 18.6): resolved by guarding with WinExist() first, confirmed to return instantly (falsy) against a
+		; non-existent target rather than hanging. Each child's own #SingleInstance force remains the backstop against
+		; a genuine duplicate either way.
+		DetectHiddenWindows(true)
+		SetTitleMatchMode(2)
+		if WinExist(script.Path " ahk_class AutoHotkey")
+			try WinClose(script.Path " ahk_class AutoHotkey")
 
-	; Use same AutoHotkey version to run scripts as this current script is using
-	; Required to deal with 'launcher' that was introduced when Autohotkey v2 is installed
-	; Requires literal quotes around variables to handle spaces in file paths/names
-	if (SubStr(script.Path, -4) = ".exe")
-		Run('"' script.Path '"', , "Hide", &pid)
-	else
-		Run('"' script.RunPath '" "' script.Path '"', , "Hide", &pid) ; specify Autohotkey version
+		; Use same AutoHotkey version to run scripts as this current script is using
+		; Required to deal with 'launcher' that was introduced when Autohotkey v2 is installed
+		; Requires literal quotes around variables to handle spaces in file paths/names
+		if (SubStr(script.Path, -4) = ".exe")
+			Run('"' script.Path '"', , "Hide", &pid)
+		else
+			Run('"' script.RunPath '" "' script.Path '"', , "Hide", &pid) ; specify Autohotkey version
+	} catch as launchErr {
+		pid := 0
+		launchError := " ERROR=" launchErr.Message
+	}
+	; A failed launch leaves Pid at 0 so MenuBuild and ExitSub never read an unset property.
 	script.Pid := pid
+	StartupLog("  launched " scriptName " pid=" pid " t=" (A_TickCount - launchLoopStart) "ms" launchError)
 }
+StartupLog("LAUNCH LOOP end t=" (A_TickCount - launchLoopStart) "ms")
 
 ; Shortcut Trick to Get Windows 7 to Update Hidden Tray (Uncomment if needed)
 ; Send("{LWin Down}b{LWin Up}{Enter}{Escape}")
@@ -229,6 +245,7 @@ OnMessage(0x7E, AHK_DISPLAYCHANGE) ; Hook Events for Display Change (used for Tr
 OnMessage(0x0011, Master_WM_QUERYENDSESSION)
 OnMessage(0x0016, Master_WM_ENDSESSION)
 OnExit(ExitSub)
+StartupLog("AUTO-EXECUTE menu and handlers ready, entering TrayIconRemove(10)")
 TrayIconRemove(10)
 
 ;
@@ -258,21 +275,58 @@ TrayIconRemove(10)
 ;
 ReloadAll(*) {
 	global Scripts
+	reloadStart := A_TickCount
+	StartupLog("ReloadAll ENTER")
 	DetectHiddenWindows(true)
 	SetTitleMatchMode(2)
 	for scriptName, script in Scripts {
 		; v2: WinClose() guarded by WinExist() first: see the identical fix/note in the auto-execute child-launch
-		; loop above (Migration-Notes.md section 18.6). ProcessClose(script.Pid) below remains the real termination
-		; mechanism regardless; this is just the same "let it exit gracefully first" nicety v1 had.
+		; loop above (Migration-Notes.md section 18.6). TerminateChildPid(script) below remains the real termination
+		; mechanism regardless, this is just the same "let it exit gracefully first" nicety v1 had.
 		if script.Path && WinExist(script.Path " ahk_class AutoHotkey")
 			try WinClose(script.Path " ahk_class AutoHotkey")
-		if script.HasOwnProp("Pid") && script.Pid {
-			try ProcessClose(script.Pid)
-			try ProcessWaitClose(script.Pid, 1)
-		}
+		if script.HasOwnProp("Pid") && script.Pid
+			TerminateChildPid(script)
 	}
+	StartupLog("ReloadAll children closed t=" (A_TickCount - reloadStart) "ms, calling Reload()")
 	Sleep(100)
 	Reload()
+	; Reload() returns while the new instance is taking over, a long gap before the next MASTER START line points at a stalled handoff.
+	StartupLog("ReloadAll Reload() returned t=" (A_TickCount - reloadStart) "ms")
+}
+
+; Terminates one managed child by PID and waits up to 1 s for it to exit, replacing ProcessClose plus ProcessWaitClose.
+; Those two built-ins enumerate the whole process table for a PID they cannot open, which takes seconds per call on this PC.
+; Measured on the live machine: 3.2 s for ProcessClose and 10.1 s for ProcessWaitClose against one already-dead PID.
+; With 12 children that stalled the exit handler for about 60 s, longer than the new instance started by Reload() is willing to wait for the old one to exit.
+; A PID that no longer exists is detected by OpenProcess failing with error 87 and costs under 1 ms.
+; Access denied or any other open failure falls back to the original built-in calls so behaviour matches the old code there.
+; The image name check stops a recycled PID from ever terminating an unrelated process.
+TerminateChildPid(script) {
+	static PROCESS_TERMINATE := 0x1, PROCESS_QUERY_LIMITED_INFORMATION := 0x1000, SYNCHRONIZE := 0x100000
+	pid := script.Pid
+	hProc := DllCall("OpenProcess", "UInt", PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, "Int", 0, "UInt", pid, "Ptr")
+	if !hProc {
+		if (A_LastError = 87)
+			return
+		try ProcessClose(pid)
+		try ProcessWaitClose(pid, 1)
+		return
+	}
+	expectedExe := (SubStr(script.Path, -4) = ".exe") ? script.Path : script.RunPath
+	SplitPath(expectedExe, &expectedName)
+	nameBuf := Buffer(2048, 0)
+	nameLen := 1024
+	if DllCall("QueryFullProcessImageNameW", "Ptr", hProc, "UInt", 0, "Ptr", nameBuf, "UInt*", &nameLen) {
+		SplitPath(StrGet(nameBuf, nameLen, "UTF-16"), &actualName)
+		if (actualName != expectedName) {
+			DllCall("CloseHandle", "Ptr", hProc)
+			return
+		}
+	}
+	DllCall("TerminateProcess", "Ptr", hProc, "UInt", 1)
+	DllCall("WaitForSingleObject", "Ptr", hProc, "UInt", 1000)
+	DllCall("CloseHandle", "Ptr", hProc)
 }
 
 ; Recompiles StartupScript.exe via build_startup_exe.ps1 in background.
@@ -400,19 +454,20 @@ TrayTipBuild() {
 ; v2: OnExit callbacks receive (ExitReason, ExitCode) as real parameters now.
 ExitSub(ExitReason, ExitCode) {
 	global Scripts
+	exitStart := A_TickCount
+	StartupLog("ExitSub ENTER reason=" ExitReason)
 	DetectHiddenWindows(true)
 	SetTitleMatchMode(2)
 	for scriptName, script in Scripts {
 		; v2: WinClose() guarded by WinExist() first: see the identical fix/note in the auto-execute child-launch
-		; loop above (Migration-Notes.md section 18.6). ProcessClose(script.Pid) below remains the real termination
+		; loop above (Migration-Notes.md section 18.6). TerminateChildPid(script) below remains the real termination
 		; mechanism regardless.
 		if script.Path && WinExist(script.Path " ahk_class AutoHotkey")
 			try WinClose(script.Path " ahk_class AutoHotkey")
-		if script.HasOwnProp("Pid") && script.Pid {
-			try ProcessClose(script.Pid)
-			try ProcessWaitClose(script.Pid, 1)
-		}
+		if script.HasOwnProp("Pid") && script.Pid
+			TerminateChildPid(script)
 	}
+	StartupLog("ExitSub DONE reason=" ExitReason " t=" (A_TickCount - exitStart) "ms")
 }
 
 Master_WM_QUERYENDSESSION(wParam, lParam, *) {
@@ -818,6 +873,21 @@ ScriptCommand_Load(itemName, itemPos, menuObj) {
 ; FUNCTIONS
 ;{-----------------------------------------------
 ;
+; Appends one timestamped line to Logs\StartupScript.log next to the other fleet logs, for diagnosing start and reload problems.
+; The file is capped at about 128 KB, past that the previous content moves to StartupScript.old.log and a fresh file starts.
+; Every step is wrapped in try so logging can never block or break the master.
+StartupLog(msg) {
+	try {
+		logDir := A_ScriptDir "\Logs"
+		if !DirExist(logDir)
+			DirCreate(logDir)
+		logFile := logDir "\StartupScript.log"
+		if (FileExist(logFile) && FileGetSize(logFile) > 131072)
+			FileMove(logFile, logDir "\StartupScript.old.log", 1)
+		FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") "." Format("{:03}", A_MSec) " [" DllCall("GetCurrentProcessId") "] " msg "`n", logFile)
+	}
+}
+
 TrayIconRemove(Attempts) {
 	global Scripts, g_IsMasterSessionEnding
 	Loop Attempts { ; Try To Remove Over Time Because Icons May Lag Especially During Bootup
