@@ -65,16 +65,8 @@ Loop
     if (LastExplorerPid && currentExplorerPid && currentExplorerPid != LastExplorerPid)
     {
         LastExplorerPid := currentExplorerPid
-        if FastProcessExist("olk.exe") {
-            try RunWait('cmd.exe /c taskkill /F /T /IM olk.exe', , "Hide")
-            Sleep(800)
-        }
-        outlookLnk := A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk"
-        if FileExist(outlookLnk) {
-            try Run('"' outlookLnk '"')
-        } else {
-            try Run("olk.exe", , "Min")
-        }
+        ; Graceful recycle with a cooldown, never a forced kill while Outlook is starting up (see RecycleOutlookGracefully).
+        RecycleOutlookGracefully()
     }
     else if (currentExplorerPid)
     {

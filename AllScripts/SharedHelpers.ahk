@@ -917,6 +917,64 @@ FastScanForExe(exeName) {
 	return 0
 }
 
+; Returns how many seconds a process has been running, or -1 when that cannot be read.
+ProcessAgeSeconds(pid) {
+	h := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr")
+	if (!h)
+		return -1
+	created := Buffer(8, 0), other := Buffer(8, 0), now := Buffer(8, 0)
+	ok := DllCall("GetProcessTimes", "Ptr", h, "Ptr", created, "Ptr", other, "Ptr", other, "Ptr", other)
+	DllCall("CloseHandle", "Ptr", h)
+	if (!ok)
+		return -1
+	DllCall("GetSystemTimeAsFileTime", "Ptr", now)
+	return (NumGet(now, 0, "Int64") - NumGet(created, 0, "Int64")) // 10000000
+}
+
+OutlookRecycleLog(msg) {
+	try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") " " msg "`n", A_ScriptDir "\Logs\OutlookRecycle.log")
+}
+
+; Recycles New Outlook (olk.exe) after an Explorer restart so its tray icon re-attaches, without ever risking its sign-in state.
+; A forced kill (taskkill /F) while Outlook is starting or refreshing its tokens can corrupt the stored sign-in and make it ask for credentials again. That happened after Explorer crashed shortly after logon.
+; So the close is graceful first, a forced kill is only the last resort and only when Outlook has been running for ForceAfterAgeSec, and a cooldown stops several watchers from recycling it in a row.
+; Returns "cooldown", "left-running", "relaunched" or "launched".
+RecycleOutlookGracefully(ForceAfterAgeSec := 300, CooldownSec := 120) {
+	stamp := A_Temp "\olk_recycle.stamp"
+	if (FileExist(stamp) && DateDiff(A_Now, FileGetTime(stamp), "Seconds") < CooldownSec) {
+		OutlookRecycleLog("skipped, another recycle ran less than " CooldownSec " s ago")
+		return "cooldown"
+	}
+	try FileOpen(stamp, "w").Close()
+	pid := FastProcessExist("olk.exe")
+	result := "launched"
+	if (pid) {
+		age := ProcessAgeSeconds(pid)
+		try RunWait('taskkill.exe /T /IM olk.exe', , "Hide")
+		ProcessWaitClose(pid, 20)
+		if (FastProcessExist("olk.exe")) {
+			if (age >= ForceAfterAgeSec) {
+				OutlookRecycleLog("graceful close ignored, forcing kill (Outlook age " age " s)")
+				try RunWait('taskkill.exe /F /T /IM olk.exe', , "Hide")
+				Sleep(800)
+			} else {
+				OutlookRecycleLog("graceful close ignored, left running because Outlook is only " age " s old (forced kill could corrupt its sign-in)")
+				return "left-running"
+			}
+		}
+		Sleep(1000)
+		result := "relaunched"
+	}
+	outlookLnk := A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk"
+	if FileExist(outlookLnk) {
+		try Run('"' outlookLnk '"')
+	} else {
+		try Run("olk.exe", , "Min")
+	}
+	OutlookRecycleLog(result)
+	return result
+}
+
 ; Queries Windows Display Engine kernel for active desktop topology ID.
 ; Returns:
 ;   1 = SDC_TOPOLOGY_INTERNAL (PC Screen Only)

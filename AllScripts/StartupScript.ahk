@@ -1045,10 +1045,14 @@ AHK_TASKBARCREATED(wParam, lParam, msg, hwnd) {
 ; Relaunch minimized Outlook after Explorer restarts so its notification tray icon re-attaches cleanly.
 ReviveOutlookOnTaskbarCreated() {
 	outlookLnk := A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk"
-	if ProcessExist("olk.exe") {
-		try RunWait('cmd.exe /c taskkill /F /T /IM olk.exe', , "Hide")
-		Sleep(500)
-	}
+	; Watchdog.ahk owns the recycle of a running Outlook and closes it gracefully.
+	; This master hook never kills it, because a forced kill during startup can corrupt the Outlook sign-in and force a new login.
+	; It only starts Outlook when nothing is running and no recycle ran in the last 2 minutes.
+	stamp := A_Temp "\olk_recycle.stamp"
+	if (FileExist(stamp) && DateDiff(A_Now, FileGetTime(stamp), "Seconds") < 120)
+		return
+	if ProcessExist("olk.exe")
+		return
 	if FileExist(outlookLnk) {
 		try Run('"' outlookLnk '"')
 	} else {
