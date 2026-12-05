@@ -227,6 +227,135 @@ if FileExist(realLogPath) {
 }
 
 ; -----------------------------------------------------------------------------
+; REACHABILITY PARSER TESTS (real functions, not a mock copy)
+; -----------------------------------------------------------------------------
+; The real functions are cut out of SunshineDisplayWatchdog.ahk by name and run inside a child interpreter.
+; Including the real script directly would start its timers and hooks, so the child receives only the extracted function text.
+
+ExtractRealFunction(src, name) {
+	if RegExMatch(src, "ms)^" . name . "\(.*?^\}", &fm)
+		return fm[0]
+	return ""
+}
+
+WriteExactFile(path, text) {
+	try FileDelete(path)
+	f := FileOpen(path, "w", "UTF-8-RAW")
+	f.Write(text)
+	f.Close()
+}
+
+realSrcPath := A_ScriptDir . "\..\SunshineDisplayWatchdog.ahk"
+realSrc := FileExist(realSrcPath) ? FileRead(realSrcPath, "UTF-8") : ""
+parseFn := ExtractRealFunction(realSrc, "SunshineWatchdog_ParseClientReachable")
+topoFn := ExtractRealFunction(realSrc, "SunshineWatchdog_IsSecondScreenOnlyFor")
+Assert("Test 16: Real parser function extracted from watchdog source", (parseFn != "" && topoFn != ""), true)
+
+; Obviously fake documentation-range style addresses, never real device addresses.
+tabletIp := "192.0.2.11"
+phoneIp := "192.0.2.12"
+tvIp := "192.0.2.13"
+hdr := "192.0.2.1    workstation   user@   windows   -`n"
+tabletOn := tabletIp . "   tablet   user@   android   -`n"
+tabletOff := tabletIp . "   tablet   user@   android   offline`n"
+phoneOn := phoneIp . "   phone   user@   android   active; direct`n"
+phoneOff := phoneIp . "   phone   user@   android   offline`n"
+tvOn := tvIp . "   tv   user@   android   -`n"
+tvOff := tvIp . "   tv   user@   android   offline`n"
+tabletPair := tabletIp . " " . phoneIp
+
+; Each case is [id, space separated client IPs, excluded IPs, status text, expected "true" or "false"].
+reachCases := [
+	["none_configured", "", "", hdr . tabletOff, "true"],
+	["empty_text", tabletIp, "", "", "true"],
+	["whitespace_only_text", tabletIp, "", "  `r`n`t`n", "true"],
+	["tablet_online", tabletIp, "", hdr . tabletOn, "true"],
+	["tablet_offline_only", tabletIp, "", hdr . tabletOff, "false"],
+	["tablet_offline_phone_online", tabletPair, "", hdr . tabletOff . phoneOn, "true"],
+	["tablet_online_phone_offline", tabletPair, "", hdr . tabletOn . phoneOff, "true"],
+	["tablet_and_phone_offline", tabletPair, "", hdr . tabletOff . phoneOff, "false"],
+	["only_phone_listed_offline", tabletPair, "", hdr . phoneOff, "false"],
+	["stopped_text", tabletIp, "", "Tailscale is stopped.`n", "true"],
+	["stopped_text_crlf", tabletIp, "", "Tailscale is stopped.`r`n", "true"],
+	["logged_out_text", tabletIp, "", "Logged out.`n", "true"],
+	["daemon_down_text", tabletIp, "", "failed to connect to local tailscaled; it doesn't appear to be running`n", "true"],
+	["ip_absent_from_output", tabletIp, "", hdr . phoneOn . tvOn, "true"],
+	["health_line_does_not_mask_offline", tabletIp, "", hdr . tabletOff . "`n# Health check:`n#     - Tailscale is stopped.`n", "false"],
+	["excluded_tv_offline_ignored", tabletIp . " " . tvIp, tvIp, hdr . tabletOn . tvOff, "true"],
+	["excluded_tv_online_never_rescues", tabletIp . " " . tvIp, tvIp, hdr . tabletOff . tvOn, "false"],
+	["excluded_only_client_fails_open", tvIp, tvIp, hdr . tvOff, "true"],
+	["substring_trap_listed_ip_longer", "192.0.2.3", "", "192.0.2.30   other   user@   linux   -`n192.0.2.3   tablet   user@   android   offline`n", "false"],
+	["substring_trap_only_longer_listed", "192.0.2.3", "", "192.0.2.30   other   user@   linux   offline`n", "true"],
+	["substring_trap_excluded_prefix", "192.0.2.30", "192.0.2.3", "192.0.2.30   tablet   user@   android   offline`n", "false"],
+	["crlf_tablet_offline_phone_online", tabletPair, "", StrReplace(hdr . tabletOff . phoneOn, "`n", "`r`n"), "true"],
+	["crlf_tablet_offline_only", tabletIp, "", StrReplace(hdr . tabletOff, "`n", "`r`n"), "false"],
+	["crlf_tablet_online", tabletIp, "", StrReplace(hdr . tabletOn, "`n", "`r`n"), "true"],
+	["tab_separated_offline", tabletIp, "", tabletIp . "`ttablet`tuser@`tandroid`toffline`n", "false"]
+]
+
+reachDir := A_Temp . "\sunshine_reach_test_" . A_TickCount
+DirCreate(reachDir)
+casesFile := reachDir . "\cases.txt"
+casesText := ""
+for c in reachCases {
+	statusFile := reachDir . "\status_" . A_Index . ".txt"
+	WriteExactFile(statusFile, c[4])
+	casesText .= "c" . A_Index . "|" . c[2] . "|" . c[3] . "|" . statusFile . "`n"
+}
+WriteExactFile(casesFile, casesText)
+
+childLines := [
+	"#Requires AutoHotkey v2.0",
+	"#NoTrayIcon",
+	"IsSecondScreenOnly() {",
+	"	return `"fallback`"",
+	"}",
+	parseFn,
+	topoFn,
+	"out := `"`"",
+	"for rowText in StrSplit(FileRead(A_Args[1], `"UTF-8`"), `"``n`", `"``r`") {",
+	"	if (rowText = `"`")",
+	"		continue",
+	"	parts := StrSplit(rowText, `"|`")",
+	"	status := FileRead(parts[4], `"UTF-8-RAW`")",
+	"	res := SunshineWatchdog_ParseClientReachable(status, StrSplit(parts[2], `" `"), parts[3])",
+	"	out .= parts[1] . `"=`" . (res ? `"true`" : `"false`") . `"``n`"",
+	"}",
+	"for t in [8, 1, 2, 4, 0, 3]",
+	"	out .= `"topo`" . t . `"=`" . SunshineWatchdog_IsSecondScreenOnlyFor(t) . `"``n`"",
+	"FileAppend(out, A_Args[2], `"UTF-8-RAW`")"
+]
+childText := ""
+for rowText in childLines
+	childText .= rowText . "`n"
+childFile := reachDir . "\child.ahk"
+resultFile := reachDir . "\result.txt"
+WriteExactFile(childFile, childText)
+
+childPid := 0
+Run('"' . A_AhkPath . '" "' . childFile . '" "' . casesFile . '" "' . resultFile . '"', , "Hide", &childPid)
+childDone := ProcessWaitClose(childPid, 30)
+Assert("Test 17: Reachability child process finished", (childDone == 0), true)
+
+resultMap := Map()
+if FileExist(resultFile) {
+	for rowText in StrSplit(FileRead(resultFile, "UTF-8-RAW"), "`n", "`r") {
+		eq := InStr(rowText, "=")
+		if (eq > 1)
+			resultMap[SubStr(rowText, 1, eq - 1)] := SubStr(rowText, eq + 1)
+	}
+}
+for c in reachCases
+	Assert("Reachability: " . c[1], resultMap.Has("c" . A_Index) ? resultMap["c" . A_Index] : "(missing)", c[5])
+Assert("Topology 8 is Second Screen Only", resultMap.Has("topo8") ? resultMap["topo8"] : "(missing)", "1")
+Assert("Topology 1 is not Second Screen Only", resultMap.Has("topo1") ? resultMap["topo1"] : "(missing)", "0")
+Assert("Topology 2 is not Second Screen Only", resultMap.Has("topo2") ? resultMap["topo2"] : "(missing)", "0")
+Assert("Topology 4 is not Second Screen Only", resultMap.Has("topo4") ? resultMap["topo4"] : "(missing)", "0")
+Assert("Unknown topology 0 defers to the fallback", resultMap.Has("topo0") ? resultMap["topo0"] : "(missing)", "fallback")
+Assert("Unlisted topology 3 defers to the fallback", resultMap.Has("topo3") ? resultMap["topo3"] : "(missing)", "fallback")
+try DirDelete(reachDir, true)
+
+; -----------------------------------------------------------------------------
 ; REPORT OUTPUT
 ; -----------------------------------------------------------------------------
 report := "====================================================`n"

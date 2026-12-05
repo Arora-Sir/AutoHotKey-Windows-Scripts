@@ -50,6 +50,9 @@ MaxFastHours            := 8
 RequiredLogStreak       := 1  ; Reduced from 16 to 1: instant pause/exit restore (under 1.5s)
 RequiredOfflineStreak   := 10 ; Tailscale secondary signal
 RequiredConnectStreak   := 1  ; Instant boost on reconnect
+; Milliseconds a "tailscale status" result stays valid before the next process spawn.
+; The offline grace period stays RequiredOfflineStreak * CheckIntervalMs (15 s) because ticks keep counting at CheckIntervalMs.
+SunshineReachabilityCacheMs := 10000
 
 LogDisconnectedStreak   := 0
 OfflineStreak           := 0
@@ -911,6 +914,8 @@ SunshineWatchdogTick() {
 	}
 
 	; Query current hardware display topology via native Windows engine
+	; The idle branch below reuses this value instead of querying again.
+	; The end-of-tick tray refresh keeps its own query because the Tailscale check can block long enough for a display switch to land.
 	topo := GetCurrentDisplayTopology()
 
 	; Query streaming status and connection event identifiers from sunshine.log
@@ -1041,9 +1046,9 @@ SunshineWatchdogTick() {
 			EnsureAudioRecordingDevice("Microphone Array")
 			if FileExist(MarkerFile)
 				FileDelete(MarkerFile)
-		} else if (!isManualGrace && IsSecondScreenOnly()) {
+		} else if (!isManualGrace && SunshineWatchdog_IsSecondScreenOnlyFor(topo)) {
 			; In Tablet Only mode with no stream events, check Tailscale reachability
-			if SunshineWatchdog_TabletReachable() {
+			if SunshineWatchdog_ClientReachable() {
 				OfflineStreak := 0
 				; Ensure speed 20 is active for tablet display if not in manual override
 				if (!g_ManualMouseOverride && GetCurrentMouseSpeed() < 20)
@@ -1054,9 +1059,9 @@ SunshineWatchdogTick() {
 					if (g_ManualMouseOverride) {
 						g_ManualMouseOverride := false
 						g_ManualOverrideConnectId := ""
-						SunshineDisplay_Log("Tablet unreachable on Tailscale: Cleared manual mouse override.")
+						SunshineDisplay_Log("Workstation clients unreachable on Tailscale: Cleared manual mouse override.")
 					}
-					SunshineWatchdog_ForceNormal("tablet unreachable on Tailscale for " (OfflineStreak * CheckIntervalMs / 1000) "s+")
+					SunshineWatchdog_ForceNormal("workstation clients unreachable on Tailscale for " (OfflineStreak * CheckIntervalMs / 1000) "s+")
 					LogDisconnectedStreak := 0
 					OfflineStreak := 0
 				}
@@ -1093,7 +1098,7 @@ SunshineWatchdog_LastClientEvent(&outConnectId := "", &outDisconnectId := "") {
 	outDisconnectId := ""
 
 	; Guard against host dormancy when Sunshine is not running.
-	if (!ProcessExist("sunshine.exe"))
+	if (!FastProcessExist("sunshine.exe"))
 		return "DISCONNECTED"
 
 	if (!SunshineLog || !FileExist(SunshineLog))
@@ -1104,7 +1109,7 @@ SunshineWatchdog_LastClientEvent(&outConnectId := "", &outDisconnectId := "") {
 		return ""
 
 	LogLength := file.Length
-	ReadLength := 65536
+	ReadLength := 262144
 	if (LogLength > ReadLength)
 		file.Seek(LogLength - ReadLength, 0)
 
@@ -1181,20 +1186,96 @@ SunshineWatchdog_LastClientEvent(&outConnectId := "", &outDisconnectId := "") {
 	return (LastDisconnectedPos > LastConnectedPos) ? "DISCONNECTED" : "CONNECTED"
 }
 
-SunshineWatchdog_TabletReachable() {
-	global SUNSHINE_TABLET_TAILSCALE_IP, PATH_TAILSCALE_EXE
-	if (!IsSet(SUNSHINE_TABLET_TAILSCALE_IP) || !SUNSHINE_TABLET_TAILSCALE_IP)
+; Pure parser for the text printed by "tailscale status". Returns true when the clients count as reachable.
+; Fails open (returns true) for every case where the text cannot prove the clients are offline.
+; Returns false only when at least one watched client IP is listed and every listed watched client line is marked offline.
+; clientIps is an array of IP strings, excludedIps is a space separated string of IPs that never count as a client.
+; IPs are matched as whole whitespace separated tokens, so 192.0.2.1 never matches 192.0.2.10.
+SunshineWatchdog_ParseClientReachable(statusText, clientIps, excludedIps := "") {
+	excluded := Map()
+	for tok in StrSplit(excludedIps, [" ", "`t", "`r", "`n", ","]) {
+		if (tok != "")
+			excluded[tok] := true
+	}
+
+	watched := Map()
+	for rawIp in clientIps {
+		ip := Trim(rawIp)
+		if (ip != "" && !excluded.Has(ip))
+			watched[ip] := true
+	}
+	if (watched.Count == 0)
 		return true
 
-	TailscaleExe := PATH_TAILSCALE_EXE
+	if (Trim(statusText, " `t`r`n") == "")
+		return true
+
+	; Stopped, logged out, starting, and daemon-down states print a single message with no peer list.
+	if (RegExMatch(statusText, "im)^\s*(?:Tailscale is (?:stopped|starting)|Logged out|NeedsLogin|Log in at:|failed to connect to local)"))
+		return true
+
+	found := 0
+	Loop Parse, statusText, "`n", "`r" {
+		line := A_LoopField
+		hit := false
+		for tok in StrSplit(line, [" ", "`t"]) {
+			if (tok != "" && watched.Has(tok)) {
+				hit := true
+				break
+			}
+		}
+		if (!hit)
+			continue
+		found++
+		if (!InStr(line, "offline"))
+			return true
+	}
+
+	return (found == 0)
+}
+
+; Answers the Second Screen Only question from a topology value the caller already queried.
+; Mirrors IsSecondScreenOnly() in SharedHelpers.ahk, which only needs its own fallback when the topology is unknown.
+SunshineWatchdog_IsSecondScreenOnlyFor(topo) {
+	if (topo == 8)
+		return true
+	if (topo == 1 || topo == 2 || topo == 4)
+		return false
+	return IsSecondScreenOnly()
+}
+
+; Reports whether any configured streaming client (tablet or phone) is reachable on Tailscale.
+; Runs one "tailscale status" process per SunshineReachabilityCacheMs and serves the cached answer in between.
+; The caller adds one to OfflineStreak per tick and ticks run every CheckIntervalMs, cached ticks included.
+; Forcing normal speed therefore still needs RequiredOfflineStreak ticks (10 x 1.5 s = 15 s) of consecutive unreachable answers, as before.
+; The cache only delays the first detection of an online to offline change by at most SunshineReachabilityCacheMs (10 s).
+; An offline to online change resets the streak at the next refresh, so a stale offline answer can hold the streak for at most 10 s.
+; Before the cache every tick also waited for the process spawn, so ticks were longer than CheckIntervalMs and the real grace was above 15 s.
+SunshineWatchdog_ClientReachable() {
+	global SUNSHINE_TABLET_TAILSCALE_IP, SUNSHINE_PHONE_TAILSCALE_IP, SUNSHINE_EXCLUDED_TV_IPS, PATH_TAILSCALE_EXE
+	global SunshineReachabilityCacheMs
+	static s_lastCheckTick := 0
+	static s_lastResult := true
+
+	clientIps := []
+	if (IsSet(SUNSHINE_TABLET_TAILSCALE_IP) && SUNSHINE_TABLET_TAILSCALE_IP)
+		clientIps.Push(SUNSHINE_TABLET_TAILSCALE_IP)
+	if (IsSet(SUNSHINE_PHONE_TAILSCALE_IP) && SUNSHINE_PHONE_TAILSCALE_IP)
+		clientIps.Push(SUNSHINE_PHONE_TAILSCALE_IP)
+
+	if (clientIps.Length == 0)
+		return true
+
+	TailscaleExe := IsSet(PATH_TAILSCALE_EXE) ? PATH_TAILSCALE_EXE : ""
 	if (!TailscaleExe || !FileExist(TailscaleExe))
 		return true
 
+	; A negative elapsed value means A_TickCount wrapped, so the cache counts as expired.
+	elapsed := A_TickCount - s_lastCheckTick
+	if (s_lastCheckTick != 0 && elapsed >= 0 && elapsed < SunshineReachabilityCacheMs)
+		return s_lastResult
+
 	TmpFile := A_Temp "\sunshine_watchdog_ts_status.tmp"
-	; v2: rebuilt as a clean expression string: v1's raw command-syntax string mixed %ComSpec% legacy
-	; deref with manual doubled-quote nesting (needed for cmd.exe's own "quoted-exe-path" > "quoted-out-file"
-	; convention). Chr(34) makes every literal quote explicit instead of ambiguous doubled-quote escaping
-	; (Migration-Notes.md 18.13); A_ComSpec replaces %ComSpec%.
 	q := Chr(34)
 	cmdLine := A_ComSpec . " /c " . q . q . TailscaleExe . q . " status > " . q . TmpFile . q . " 2>&1" . q
 	RunWait(cmdLine, , "Hide")
@@ -1202,14 +1283,14 @@ SunshineWatchdog_TabletReachable() {
 	try StatusOutput := FileRead(TmpFile)
 	try FileDelete(TmpFile)
 
-	if !InStr(StatusOutput, SUNSHINE_TABLET_TAILSCALE_IP)
-		return true
+	excludedIps := IsSet(SUNSHINE_EXCLUDED_TV_IPS) ? SUNSHINE_EXCLUDED_TV_IPS : ""
+	s_lastResult := SunshineWatchdog_ParseClientReachable(StatusOutput, clientIps, excludedIps)
+	s_lastCheckTick := A_TickCount
+	return s_lastResult
+}
 
-	Loop Parse, StatusOutput, "`n", "`r"
-		if InStr(A_LoopField, SUNSHINE_TABLET_TAILSCALE_IP)
-			return !InStr(A_LoopField, "offline")
-
-	return true
+SunshineWatchdog_TabletReachable() {
+	return SunshineWatchdog_ClientReachable()
 }
 
 SunshineDisplay_Log(msg) {
@@ -1324,9 +1405,17 @@ ToggleMouseSpeed() {
 
 PublishSunshineTrayManifest() {
 	global g_CurrentMouseSpeedLabel
+	static s_lastPublishedLabel := ""
 	curSpeed := GetCurrentMouseSpeed()
 	speedLabel := (curSpeed >= 20) ? "Mouse Speed: Fast (20)`tClick for Normal" : "Mouse Speed: Normal (10)`tClick for Fast"
 	g_CurrentMouseSpeedLabel := speedLabel
+
+	; The speed label is the only part of the manifest that changes, so an unchanged label means identical file content.
+	; The existence check republishes the file if something deleted it, and the first call at startup always publishes.
+	SplitPath(A_ScriptFullPath, , , , &scriptNameNoExt)
+	if (speedLabel == s_lastPublishedLabel && FileExist(A_Temp "\ahk_traymenu_" scriptNameNoExt ".txt"))
+		return
+	s_lastPublishedLabel := speedLabel
 	PublishTrayMenuManifest([ ["PC Screen Only (1080p @ 144Hz)`tWin+Alt+P", "Menu_SwitchLaptopOnly"]
 	                        , ["Tablet Only (2560x1600 @ 120Hz)`tWin+Alt+P", "Menu_SwitchTabletOnly"]
 	                        , ["Extend Displays (Dual Screens)`tWin+Alt+Shift+P", "Menu_SwitchExtend"]
