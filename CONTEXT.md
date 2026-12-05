@@ -26,7 +26,8 @@ The fleet runs under AutoHotkey v2.0. Every script starts with `#Requires AutoHo
 | `AllScripts/SharedHelpers.ahk` | Shared Function Library | Included by children (`Persistent()` call for its own standalone tray item) | HUD badges (`ShowBottomRightBadge`), dual option popup (`ShowDualOptionPrompt`), named mutex (`AcquireNamedMutex`), debounce timers (`DebounceArmTimer`), atomic audio endpoint routing (`SetAudioRecordingDevice`), and tray manifest publishing. |
 | `AllScripts/PowerShell/SendToDevice_Adb.ps1` | Wireless ADB Pusher | Spawned asynchronously by `WirelessShare.ahk` | Fast .NET socket probe (500ms), dual-IP failover (Tailscale to local Wi-Fi), non-destructive duplicate auto-numbering, Android 14 MediaStore volume indexing, on-screen HUD completion badges, and direct DocumentsUI folder viewing. |
 | `AllScripts/PowerShell/apply_ssn_layout.ps1` | Sticky Notes Engine | Spawned on display changes | Uses native Win32 `OpenDesktop` and thread enumeration to lock Simple Sticky Notes into deterministic pixel columns. |
-| `AllScripts/Tests/Test_SunshineWatchdog.ahk` | Automated Test Suite | Standalone test runner | Validates 15 test cases covering stream event parsing, process dormancy guards, and uptime freshness with zero external network or process dependencies. |
+| `AllScripts/Tests/Test_SunshineWatchdog.ahk` | Automated Test Suite | Standalone test runner | Validates 48 test cases covering stream event parsing, process dormancy guards, uptime freshness, and Tailscale client reachability parsing with zero external network or process dependencies. |
+| `AllScripts/Tests/Test_FastProcessExist.ahk` | Automated Test Suite | Standalone test runner | Validates `FastProcessExist` against a spawned `ping.exe` (detect, exact PID kill, relaunch, absent name, parity with the built-in call). |
 
 ---
 
