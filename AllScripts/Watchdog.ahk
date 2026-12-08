@@ -65,10 +65,26 @@ ShellExplorerPid() {
 TrafficMonitorHungCount := 0
 LastExplorerPid := ShellExplorerPid()
 
+; NOTE: A restart normally takes 4 to 20 seconds, and one CopyClip restart took 149 seconds with nothing recorded to explain it.
+; NOTE: The log holds restarts of apps that were running before, lookups over 5 seconds and passes over 20 seconds.
+WatchdogLog(msg) {
+    try {
+        DirCreate(A_ScriptDir "\Logs")
+        FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") " " msg "`n", A_ScriptDir "\Logs\Watchdog.log")
+    }
+}
+WasRunning := Map()
+PreviousPassStart := A_TickCount
+
 Loop
 {
     if (g_IsWatchdogSessionEnding)
         break
+    PassStart := A_TickCount
+    SincePrevious := PassStart - PreviousPassStart
+    PreviousPassStart := PassStart
+    if (SincePrevious > CheckIntervalMs + 20000)
+        WatchdogLog("slow pass: " SincePrevious " ms since the previous pass began")
 
     currentExplorerPid := ShellExplorerPid()
     if (LastExplorerPid && currentExplorerPid && currentExplorerPid != LastExplorerPid)
@@ -94,7 +110,18 @@ Loop
         if !(app.name && app.path) ; skip malformed entries instead of erroring on blank Run
             continue
         appName := app.name
+        lookupStart := A_TickCount
         pid := FastProcessExist(appName)
+        lookupMs := A_TickCount - lookupStart
+        if (lookupMs > 5000)
+            WatchdogLog("slow lookup: " appName " took " lookupMs " ms")
+        if (pid)
+            WasRunning[appName] := true
+        else if WasRunning.Get(appName, false)
+        {
+            WasRunning[appName] := false
+            WatchdogLog("restarting " appName ", lookup " lookupMs " ms, " SincePrevious " ms since the previous pass")
+        }
         if !pid
         {
             cmd := app.path

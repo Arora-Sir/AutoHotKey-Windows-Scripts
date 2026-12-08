@@ -22,7 +22,7 @@ DetectHiddenWindows(true)
 ; OVERVIEW (detail lives in each section below):
 ;   Tailscale: launches its tray app in the same startup burst as the other scripts, skips it if already running
 ;   Google Drive: launches it silently (--startup_mode), independent of Task Manager's Startup Apps toggle
-;   GravityBridge / CopyClip: launches both Python servers under renamed pythonw.exe copies; ForceRestart=true here so an edited .py picks up on boot/reload
+;   GravityBridge: launches its Python server under a renamed pythonw.exe copy; ForceRestart=true so an edited .py picks up on boot/reload
 ;   Sefirah: reconnects after sleep/wake and keeps SEFIRAH_PRIORITY_TARGET as the active device whenever it's reachable
 ;   (WSL ext4 Backup SSD auto-mount/eject now lives entirely in AllScripts/Ext4SsdManager.ahk)
 
@@ -41,7 +41,7 @@ DetectHiddenWindows(true)
 ; That means the phone can only "win" by being the LAST one to (re)authenticate, not by any setting, so both the wake hook and the poll below always reconnect SEFIRAH_PRIORITY_TARGET last / on its own, deliberately.
 ; The poll also hands ActiveDevice to whatever else is reachable in SEFIRAH_ADB_TARGETS the moment the priority target drops, so it doesn't sit "Selected" but unreachable indefinitely.
 ;
-; Pairs with the CopyClip Python server which handles clipboard / notification sync.
+; Pairs with CopyClip, which handles clipboard / notification sync.
 ; Together they replace Microsoft Phone Link on this machine.
 ;
 ; Dependencies (all from LocalPaths.ahk):
@@ -134,11 +134,11 @@ Background_BootLaunchers() {
     if (!FastProcessExist("GoogleDriveFS.exe") && GoogleDrivePath)
         Run(GoogleDrivePath, , "Hide")
 
-    ; Auto-start / reload GravityBridge Proxy Server & CopyClip.
-    ; Named per-project so Task Manager's Name column shows "CopyClip_Python.exe" / "GravityBridge_Python.exe" instead of an anonymous "pythonw.exe" you can't tell apart.
-    ; ForceRestart=true here on purpose: this call only runs at boot or when you hit the global reload hotkey, both are moments you'd want an edited proxy.py/copyclip.py picked up, so it always kills and relaunches rather than skipping an already-healthy instance.
+    ; Auto-start / reload the GravityBridge proxy server.
+    ; Named per project so Task Manager shows "GravityBridge_Python.exe" instead of an anonymous "pythonw.exe".
+    ; CopyClip is not started here: the Watchdog launches CopyClip.exe and its single-instance lock stops a second copy.
     RestartNamedPythonServer("GravityBridge", PATH_GRAVITY_BRIDGE "\proxy.py",,, true)
-    RestartNamedPythonServer("CopyClip", PATH_COPYCLIP "\windows_app\tray.py",,, true) ; Can also use "Safirah"
+    ; CopyClip (Rust 4.x) is launched and kept alive by its Watchdog entry in LocalPaths.ahk.
 }
 
 ; WM_POWERBROADCAST handler: must stay lightweight; called on the AHK message pump.
