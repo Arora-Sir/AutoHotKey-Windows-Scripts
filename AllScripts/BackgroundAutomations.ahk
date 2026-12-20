@@ -112,9 +112,24 @@ global g_GhostCandidateCount := 0
 global g_GhostReaperShowBadge := true
 SetTimer(ChromeGhostReaperTick, 60000)
 
+; Issue Watcher Routing state (initialized before auto-execute return).
+global g_IssueWatcherGui := ""
+global g_IssueWatcherOrder := ["antigravity", "codex", "claude"]
+global g_IssueWatcherEnabled := Map("antigravity", true, "codex", true, "claude", false)
+global g_IssueWatcherFallback := true
+global g_IssueWatcherCooldownHours := 24
+global g_IssueWatcherModelsRaw := ""
+global g_IssueWatcherStatusLines := Map("antigravity", "idle", "codex", "idle", "claude", "idle")
+global g_IssueWatcherStatusColors := Map("antigravity", "8B949E", "codex", "8B949E", "claude", "8B949E")
+global g_IssueWatcherRowCtrls := []
+global g_IssueWatcherFallbackPill := ""
+global g_IssueWatcherSubtitleCtl := ""
+global g_IssueWatcherPointerHwnds := []
+
 ; Run the boot launchers last, after every hook and timer above is registered.
 ; The negative period makes this a one-shot that fires as soon as the auto-execute section returns.
 SetTimer(Background_BootLaunchers, -1)
+IssueWatcher_InitTrayMenu()
 return ; End of auto-execute section
 
 ; Boot-time launches, in the original order: Tailscale tray, Google Drive, GravityBridge, CopyClip.
@@ -651,4 +666,479 @@ ChromeGhostReaperTick() {
         ShowBottomRightBadge("[GHOST REAPER] Chrome cleaned. Ready for new launch.", "1A6E3C", 3000)
 }
 ; [END: Chrome Ghost Browser Reaper]
+
+; =============================================================================
+; ISSUE WATCHER ROUTING: Tray Submenu + Compact Bottom-Right Popup
+; Controls the non-elevated issue_watcher.py daemon purely through JSON/flag
+; files under ~/.gemini/skills/scripts/Python so AHK never launches it elevated.
+; =============================================================================
+
+IssueWatcher_BaseDir() {
+    return EnvGet("USERPROFILE") "\.gemini\skills\scripts\Python"
+}
+
+IssueWatcher_ConfigPath() {
+    return IssueWatcher_BaseDir() "\issue_watcher_config.json"
+}
+
+IssueWatcher_StatusPath() {
+    return IssueWatcher_BaseDir() "\issue_watcher_status.json"
+}
+
+IssueWatcher_LogPath() {
+    return IssueWatcher_BaseDir() "\issue_watcher.log"
+}
+
+IssueWatcher_DisplayName(key) {
+    if (key = "antigravity")
+        return "Antigravity (agy)"
+    if (key = "codex")
+        return "Codex (ChatGPT)"
+    if (key = "claude")
+        return "Claude Code"
+    return key
+}
+
+IssueWatcher_InitTrayMenu() {
+    RegisterTrayMenuHandler("IssueWatcherConfigure", IssueWatcher_ShowPanel)
+    RegisterTrayMenuHandler("IssueWatcherPresetAgyCodex", IssueWatcher_PresetAgyCodex)
+    RegisterTrayMenuHandler("IssueWatcherPresetCodexAgy", IssueWatcher_PresetCodexAgy)
+    RegisterTrayMenuHandler("IssueWatcherPresetPauseAll", IssueWatcher_PresetPauseAll)
+    RegisterTrayMenuHandler("IssueWatcherCheckNow", IssueWatcher_RequestCheckNow)
+    RegisterTrayMenuHandler("IssueWatcherOpenLog", IssueWatcher_OpenLog)
+    PublishTrayMenuManifest([ ["Issue Watcher: Configure Priority...", "IssueWatcherConfigure"]
+                            , ["Issue Watcher: Antigravity > Codex", "IssueWatcherPresetAgyCodex"]
+                            , ["Issue Watcher: Codex > Antigravity", "IssueWatcherPresetCodexAgy"]
+                            , ["Issue Watcher: Pause All Agents", "IssueWatcherPresetPauseAll"]
+                            , ["-"]
+                            , ["Issue Watcher: Check Now", "IssueWatcherCheckNow"]
+                            , ["Issue Watcher: Open Log", "IssueWatcherOpenLog"] ])
+}
+
+IssueWatcher_DefaultModelsJson() {
+    return '{'
+        . '`n    "antigravity": { "model": "gemini-helium-high", "effort": "high" },'
+        . '`n    "codex": { "model": "gpt-6.2-sol", "effort": "medium" },'
+        . '`n    "claude": { "model": "sonnet", "effort": "high" }'
+        . '`n  }'
+}
+
+IssueWatcher_LoadConfig() {
+    global g_IssueWatcherOrder, g_IssueWatcherEnabled, g_IssueWatcherFallback
+    global g_IssueWatcherCooldownHours, g_IssueWatcherModelsRaw
+
+    defaults := ["antigravity", "codex", "claude"]
+    g_IssueWatcherOrder := defaults.Clone()
+    g_IssueWatcherEnabled := Map("antigravity", true, "codex", true, "claude", false)
+    g_IssueWatcherFallback := true
+    g_IssueWatcherCooldownHours := 24
+    g_IssueWatcherModelsRaw := IssueWatcher_DefaultModelsJson()
+
+    cfgPath := IssueWatcher_ConfigPath()
+    if !FileExist(cfgPath)
+        return
+    try {
+        raw := FileRead(cfgPath, "UTF-8-RAW")
+    } catch {
+        return
+    }
+
+    if RegExMatch(raw, 's)"priority"\s*:\s*\[([^\]]*)\]', &mPrio) {
+        parsed := []
+        pos := 1
+        while RegExMatch(mPrio[1], '"(antigravity|codex|claude)"', &mItem, pos) {
+            key := mItem[1]
+            already := false
+            for existing in parsed {
+                if (existing = key) {
+                    already := true
+                    break
+                }
+            }
+            if !already
+                parsed.Push(key)
+            pos := mItem.Pos + mItem.Len
+        }
+        for key in defaults {
+            already := false
+            for existing in parsed {
+                if (existing = key) {
+                    already := true
+                    break
+                }
+            }
+            if !already
+                parsed.Push(key)
+        }
+        g_IssueWatcherOrder := parsed
+    }
+
+    if RegExMatch(raw, 's)"enabled"\s*:\s*\{([^\}]*)\}', &mEn) {
+        for key in defaults {
+            if RegExMatch(mEn[1], '"' key '"\s*:\s*(true|false)', &mVal)
+                g_IssueWatcherEnabled[key] := (mVal[1] = "true")
+        }
+    }
+
+    if RegExMatch(raw, '"fallback_on_error"\s*:\s*(true|false)', &mFb)
+        g_IssueWatcherFallback := (mFb[1] = "true")
+
+    if RegExMatch(raw, '"cooldown_hours"\s*:\s*([0-9]+(?:\.[0-9]+)?)', &mCd)
+        g_IssueWatcherCooldownHours := Number(mCd[1])
+
+    modelsStart := InStr(raw, '"models"')
+    if (modelsStart > 0) {
+        braceOpen := InStr(raw, "{", false, modelsStart)
+        if (braceOpen > 0) {
+            depth := 0
+            idx := braceOpen
+            len := StrLen(raw)
+            while (idx <= len) {
+                ch := SubStr(raw, idx, 1)
+                if (ch = "{")
+                    depth += 1
+                else if (ch = "}") {
+                    depth -= 1
+                    if (depth = 0) {
+                        g_IssueWatcherModelsRaw := SubStr(raw, braceOpen, idx - braceOpen + 1)
+                        break
+                    }
+                }
+                idx += 1
+            }
+        }
+    }
+}
+
+IssueWatcher_SaveConfig() {
+    global g_IssueWatcherOrder, g_IssueWatcherEnabled, g_IssueWatcherFallback
+    global g_IssueWatcherCooldownHours, g_IssueWatcherModelsRaw
+
+    prioLines := ""
+    for i, key in g_IssueWatcherOrder
+        prioLines .= (i > 1 ? ",`n" : "") '    "' key '"'
+
+    fbStr := g_IssueWatcherFallback ? "true" : "false"
+    enAgy := g_IssueWatcherEnabled["antigravity"] ? "true" : "false"
+    enCodex := g_IssueWatcherEnabled["codex"] ? "true" : "false"
+    enClaude := g_IssueWatcherEnabled["claude"] ? "true" : "false"
+    modelsJson := g_IssueWatcherModelsRaw != "" ? g_IssueWatcherModelsRaw : IssueWatcher_DefaultModelsJson()
+
+    json := '{`n'
+        . '  "priority": [`n' prioLines '`n  ],`n'
+        . '  "enabled": {`n'
+        . '    "antigravity": ' enAgy ',`n'
+        . '    "codex": ' enCodex ',`n'
+        . '    "claude": ' enClaude '`n'
+        . '  },`n'
+        . '  "fallback_on_error": ' fbStr ',`n'
+        . '  "cooldown_hours": ' g_IssueWatcherCooldownHours ',`n'
+        . '  "models": ' modelsJson '`n'
+        . '}`n'
+
+    cfgPath := IssueWatcher_ConfigPath()
+    ; Overwrite in place so the non-elevated watcher keeps existing file ownership and ACL.
+    try {
+        f := FileOpen(cfgPath, "w", "UTF-8-RAW")
+        if !f
+            throw Error("Could not open config file for write")
+        f.Write(json)
+        f.Close()
+        return true
+    } catch as err {
+        ShowBottomRightBadge("Issue Watcher save failed: " err.Message, "8B0000", 3500)
+        return false
+    }
+}
+
+IssueWatcher_LoadStatus() {
+    global g_IssueWatcherStatusLines, g_IssueWatcherStatusColors
+    defaults := ["antigravity", "codex", "claude"]
+    g_IssueWatcherStatusLines := Map()
+    g_IssueWatcherStatusColors := Map()
+    for key in defaults {
+        g_IssueWatcherStatusLines[key] := "idle"
+        g_IssueWatcherStatusColors[key] := "8B949E"
+    }
+
+    statusPath := IssueWatcher_StatusPath()
+    if !FileExist(statusPath)
+        return
+    try {
+        raw := FileRead(statusPath, "UTF-8-RAW")
+    } catch {
+        return
+    }
+
+    for key in defaults {
+        kPos := InStr(raw, '"' key '"')
+        if (kPos <= 0)
+            continue
+        braceOpen := InStr(raw, "{", false, kPos)
+        braceClose := InStr(raw, "}", false, braceOpen)
+        if (braceOpen <= 0 || braceClose <= braceOpen)
+            continue
+        block := SubStr(raw, braceOpen, braceClose - braceOpen + 1)
+        st := RegExMatch(block, '"status"\s*:\s*"([^"]*)"', &mSt) ? mSt[1] : "idle"
+        ek := RegExMatch(block, '"error_kind"\s*:\s*"([^"]*)"', &mEk) ? mEk[1] : ""
+        es := RegExMatch(block, '"error_summary"\s*:\s*"([^"]*)"', &mEs) ? mEs[1] : ""
+        repo := RegExMatch(block, '"last_repo"\s*:\s*"([^"]*)"', &mRp) ? mRp[1] : ""
+        cd := RegExMatch(block, '"cooldown_until"\s*:\s*([0-9]+)', &mCd) ? Integer(mCd[1]) : 0
+        nowUnix := DateDiff(A_NowUTC, "19700101000000", "Seconds")
+        if (cd > nowUnix) {
+            mins := Ceil((cd - nowUnix) / 60)
+            g_IssueWatcherStatusLines[key] := "cooldown (" mins "m left)" (ek != "" ? " - " ek : "")
+            g_IssueWatcherStatusColors[key] := "D29922"
+        } else if (st = "failed" && (ek != "" || es != "")) {
+            line := "failed (" (ek != "" ? ek : "error") ")"
+            if (es != "")
+                line .= ": " SubStr(es, 1, 46)
+            g_IssueWatcherStatusLines[key] := line
+            g_IssueWatcherStatusColors[key] := "F85149"
+        } else if (st = "finished" && repo != "") {
+            g_IssueWatcherStatusLines[key] := "ok (" repo ")"
+            g_IssueWatcherStatusColors[key] := "3FB950"
+        } else {
+            g_IssueWatcherStatusLines[key] := st
+            g_IssueWatcherStatusColors[key] := "8B949E"
+        }
+    }
+}
+
+IssueWatcher_SummaryText() {
+    global g_IssueWatcherOrder, g_IssueWatcherEnabled
+    active := ""
+    for key in g_IssueWatcherOrder {
+        if g_IssueWatcherEnabled[key]
+            active .= (active != "" ? " > " : "") key
+    }
+    return active != "" ? active : "paused (all off)"
+}
+
+IssueWatcher_ApplyPreset(orderArr, enabledMap, label) {
+    global g_IssueWatcherOrder, g_IssueWatcherEnabled
+    IssueWatcher_LoadConfig()
+    g_IssueWatcherOrder := orderArr.Clone()
+    g_IssueWatcherEnabled := enabledMap.Clone()
+    if IssueWatcher_SaveConfig() {
+        ShowBottomRightBadge("Issue Watcher: " label, "1A6E3C", 3000)
+        IssueWatcher_RefreshPanelControls()
+    }
+}
+
+IssueWatcher_PresetAgyCodex(*) {
+    IssueWatcher_ApplyPreset(["antigravity", "codex", "claude"]
+        , Map("antigravity", true, "codex", true, "claude", false)
+        , "Antigravity > Codex")
+}
+
+IssueWatcher_PresetCodexAgy(*) {
+    IssueWatcher_ApplyPreset(["codex", "antigravity", "claude"]
+        , Map("antigravity", true, "codex", true, "claude", false)
+        , "Codex > Antigravity")
+}
+
+IssueWatcher_PresetPauseAll(*) {
+    global g_IssueWatcherOrder
+    IssueWatcher_LoadConfig()
+    IssueWatcher_ApplyPreset(g_IssueWatcherOrder
+        , Map("antigravity", false, "codex", false, "claude", false)
+        , "Paused (all disabled)")
+}
+
+IssueWatcher_WriteFlag(flagName, badgeMsg) {
+    flagPath := IssueWatcher_BaseDir() "\" flagName
+    try {
+        f := FileOpen(flagPath, "w", "UTF-8-RAW")
+        if !f
+            throw Error("Cannot write flag")
+        f.Write(A_NowUTC)
+        f.Close()
+        ShowBottomRightBadge(badgeMsg, "1A6E3C", 3000)
+    } catch as err {
+        ShowBottomRightBadge("Issue Watcher error: " err.Message, "8B0000", 3500)
+    }
+}
+
+IssueWatcher_RequestCheckNow(*) {
+    IssueWatcher_WriteFlag("issue_watcher_check_now.flag", "Issue Watcher: Check Now queued (<=30s)")
+}
+
+IssueWatcher_RequestClearCooldowns(*) {
+    IssueWatcher_WriteFlag("issue_watcher_clear_cooldowns.flag", "Issue Watcher: Clear cooldowns queued")
+}
+
+IssueWatcher_OpenLog(*) {
+    logPath := IssueWatcher_LogPath()
+    if FileExist(logPath)
+        Run(logPath)
+    else
+        ShowBottomRightBadge("Issue Watcher log not found yet", "8B0000", 2500)
+}
+
+IssueWatcher_ToggleAgent(idx, *) {
+    global g_IssueWatcherOrder, g_IssueWatcherEnabled
+    if (idx < 1 || idx > g_IssueWatcherOrder.Length)
+        return
+    key := g_IssueWatcherOrder[idx]
+    g_IssueWatcherEnabled[key] := !g_IssueWatcherEnabled[key]
+    IssueWatcher_RefreshPanelControls()
+}
+
+IssueWatcher_ToggleFallback(*) {
+    global g_IssueWatcherFallback
+    g_IssueWatcherFallback := !g_IssueWatcherFallback
+    IssueWatcher_RefreshPanelControls()
+}
+
+IssueWatcher_MoveRow(idx, delta, *) {
+    global g_IssueWatcherOrder
+    newIdx := idx + delta
+    if (newIdx < 1 || newIdx > g_IssueWatcherOrder.Length)
+        return
+    tmp := g_IssueWatcherOrder[idx]
+    g_IssueWatcherOrder[idx] := g_IssueWatcherOrder[newIdx]
+    g_IssueWatcherOrder[newIdx] := tmp
+    IssueWatcher_RefreshPanelControls()
+}
+
+IssueWatcher_RefreshPanelControls() {
+    global g_IssueWatcherGui, g_IssueWatcherOrder, g_IssueWatcherEnabled
+    global g_IssueWatcherFallback, g_IssueWatcherStatusLines, g_IssueWatcherStatusColors
+    global g_IssueWatcherRowCtrls, g_IssueWatcherFallbackPill, g_IssueWatcherSubtitleCtl
+    if !IsObject(g_IssueWatcherGui) || (g_IssueWatcherRowCtrls.Length != g_IssueWatcherOrder.Length)
+        return
+    if IsObject(g_IssueWatcherSubtitleCtl)
+        g_IssueWatcherSubtitleCtl.Text := "Active: " IssueWatcher_SummaryText() "  (Esc to close)"
+    for i, key in g_IssueWatcherOrder {
+        row := g_IssueWatcherRowCtrls[i]
+        isEnabled := g_IssueWatcherEnabled[key]
+        row.rank.Text := i
+        row.name.Text := IssueWatcher_DisplayName(key)
+        row.name.SetFont("s9 Bold c" (isEnabled ? "F0F6FC" : "8B949E"), "Segoe UI")
+        stColor := g_IssueWatcherStatusColors.Has(key) ? g_IssueWatcherStatusColors[key] : "8B949E"
+        row.status.Text := g_IssueWatcherStatusLines.Has(key) ? g_IssueWatcherStatusLines[key] : "idle"
+        row.status.SetFont("s8 c" stColor, "Segoe UI")
+        if isEnabled
+            UpdateCardPillStyle(row.toggle, "ON", "163322", "3FB950", "s8 Bold")
+        else
+            UpdateCardPillStyle(row.toggle, "OFF", "30363D", "8B949E", "s8 Bold")
+        canUp := (i > 1)
+        canDn := (i < g_IssueWatcherOrder.Length)
+        UpdateCardPillStyle(row.upBtn, Chr(0x25B2), canUp ? "2D333B" : "1C2128", canUp ? "E6EDF3" : "484F58", "s8")
+        UpdateCardPillStyle(row.dnBtn, Chr(0x25BC), canDn ? "2D333B" : "1C2128", canDn ? "E6EDF3" : "484F58", "s8")
+        WinRedraw(row.name)
+        WinRedraw(row.status)
+    }
+    if IsObject(g_IssueWatcherFallbackPill) {
+        if g_IssueWatcherFallback
+            UpdateCardPillStyle(g_IssueWatcherFallbackPill, "ON", "163322", "3FB950", "s8 Bold")
+        else
+            UpdateCardPillStyle(g_IssueWatcherFallbackPill, "OFF", "30363D", "8B949E", "s8 Bold")
+    }
+}
+
+IssueWatcher_SaveFromPanel(*) {
+    if IssueWatcher_SaveConfig() {
+        ShowBottomRightBadge("Issue Watcher saved: " IssueWatcher_SummaryText(), "1A6E3C", 3000)
+        IssueWatcher_ClosePanel()
+    }
+}
+
+IssueWatcher_ClosePanel(*) {
+    global g_IssueWatcherGui, g_IssueWatcherRowCtrls, g_IssueWatcherFallbackPill
+    global g_IssueWatcherSubtitleCtl, g_IssueWatcherPointerHwnds
+    ClearCardPointers(g_IssueWatcherPointerHwnds)
+    g_IssueWatcherPointerHwnds := []
+    if IsObject(g_IssueWatcherGui) {
+        try g_IssueWatcherGui.Destroy()
+    }
+    g_IssueWatcherGui := ""
+    g_IssueWatcherRowCtrls := []
+    g_IssueWatcherFallbackPill := ""
+    g_IssueWatcherSubtitleCtl := ""
+}
+
+IssueWatcher_ShowPanel(*) {
+    global g_IssueWatcherGui, g_IssueWatcherRowCtrls, g_IssueWatcherFallbackPill
+    global g_IssueWatcherSubtitleCtl, g_IssueWatcherPointerHwnds
+
+    IssueWatcher_ClosePanel()
+    IssueWatcher_LoadConfig()
+    IssueWatcher_LoadStatus()
+
+    scale := Max(1.0, A_ScreenDPI / 96.0)
+    s(v) => Floor(v * scale)
+
+    cardW := s(460)
+    cardH := s(378)
+    cornerR := s(16)
+    padX := s(20)
+    innerW := cardW - (padX * 2)
+
+    ; Outer #30363D layer provides a crisp 1px border around the #161B22 card body.
+    g := CreateDarkCard("Issue Watcher Routing", "30363D", IssueWatcher_ClosePanel)
+    inner := g.AddText("x1 y1 w" (cardW - 2) " h" (cardH - 2) " Background161B22", "")
+    ApplyRoundedCorners(inner.Hwnd, cardW - 2, cardH - 2, cornerR)
+
+    ; Header
+    g.SetFont("s11 Bold cF0F6FC", "Segoe UI")
+    g.AddText("x" padX " y" s(16) " w" s(376) " h" s(24) " BackgroundTrans", "Issue Watcher Routing")
+    g.SetFont("s8 c8B949E", "Segoe UI")
+    g_IssueWatcherSubtitleCtl := g.AddText("x" padX " y" s(40) " w" s(376) " h" s(18) " BackgroundTrans +0x4000", "")
+    AddCardPill(g, cardW - padX - s(28), s(18), s(28), s(28), Chr(0x00D7), "21262D", "C9D1D9", IssueWatcher_ClosePanel, s(9), "s11 Bold", "Center", g_IssueWatcherPointerHwnds)
+
+    ; Subtle divider below header
+    g.AddText("x" padX " y" s(66) " w" innerW " h1 Background21262D", "")
+
+    ; Elevated agent priority rows
+    g_IssueWatcherRowCtrls := []
+    rowH := s(58)
+    rowGap := s(8)
+    rowY := s(78)
+    Loop 3 {
+        idx := A_Index
+        rowBg := g.AddText("x" padX " y" rowY " w" innerW " h" rowH " Background21262D", "")
+        ApplyRoundedCorners(rowBg.Hwnd, innerW, rowH, s(12))
+
+        g.SetFont("s9 Bold c90CAF9", "Segoe UI")
+        rankPill := g.AddText("x" (padX + s(12)) " y" (rowY + s(15)) " w" s(28) " h" s(28) " Center 0x200 Background1F3A5A", idx)
+        ApplyRoundedCorners(rankPill.Hwnd, s(28), s(28), s(8))
+
+        g.SetFont("s9 Bold cF0F6FC", "Segoe UI")
+        nameCtl := g.AddText("x" (padX + s(50)) " y" (rowY + s(10)) " w" s(218) " h" s(20) " BackgroundTrans +0x4000", "")
+
+        g.SetFont("s8 c8B949E", "Segoe UI")
+        statusCtl := g.AddText("x" (padX + s(50)) " y" (rowY + s(31)) " w" s(218) " h" s(18) " BackgroundTrans +0x4000", "")
+
+        togglePill := AddCardPill(g, padX + s(276), rowY + s(15), s(54), s(28), "ON", "163322", "3FB950", IssueWatcher_ToggleAgent.Bind(idx), s(9), "s8 Bold", "Center", g_IssueWatcherPointerHwnds)
+        upPill := AddCardPill(g, padX + s(338), rowY + s(15), s(32), s(28), Chr(0x25B2), "2D333B", "E6EDF3", IssueWatcher_MoveRow.Bind(idx, -1), s(8), "s8", "Center", g_IssueWatcherPointerHwnds)
+        dnPill := AddCardPill(g, padX + s(376), rowY + s(15), s(32), s(28), Chr(0x25BC), "2D333B", "E6EDF3", IssueWatcher_MoveRow.Bind(idx, 1), s(8), "s8", "Center", g_IssueWatcherPointerHwnds)
+
+        g_IssueWatcherRowCtrls.Push({rank: rankPill, name: nameCtl, status: statusCtl, toggle: togglePill, upBtn: upPill, dnBtn: dnPill})
+        rowY += rowH + rowGap
+    }
+
+    ; Auto-fallback toggle bar
+    fbY := s(278)
+    fbH := s(36)
+    fbBg := g.AddText("x" padX " y" fbY " w" innerW " h" fbH " Background1C2128", "")
+    ApplyRoundedCorners(fbBg.Hwnd, innerW, fbH, s(10))
+    g.SetFont("s8 cC9D1D9", "Segoe UI")
+    g.AddText("x" (padX + s(12)) " y" (fbY + s(9)) " w" s(320) " h" s(18) " BackgroundTrans", "Auto-fallback on auth, billing, or quota error")
+    g_IssueWatcherFallbackPill := AddCardPill(g, padX + innerW - s(66), fbY + s(5), s(54), s(26), "ON", "163322", "3FB950", IssueWatcher_ToggleFallback, s(9), "s8 Bold", "Center", g_IssueWatcherPointerHwnds)
+
+    ; Action pills
+    btnY := s(326)
+    btnH := s(34)
+    AddCardPill(g, padX, btnY, s(96), btnH, "Check Now", "1F2E45", "E6EDF3", IssueWatcher_RequestCheckNow, s(9), "s9 Bold", "Center", g_IssueWatcherPointerHwnds)
+    AddCardPill(g, padX + s(104), btnY, s(120), btnH, "Clear Cooldown", "21262D", "C9D1D9", IssueWatcher_RequestClearCooldowns, s(9), "s8 Bold", "Center", g_IssueWatcherPointerHwnds)
+    AddCardPill(g, padX + s(232), btnY, s(62), btnH, "Log", "21262D", "C9D1D9", IssueWatcher_OpenLog, s(9), "s9 Bold", "Center", g_IssueWatcherPointerHwnds)
+    AddCardPill(g, padX + s(302), btnY, s(118), btnH, "Save", "238636", "FFFFFF", IssueWatcher_SaveFromPanel, s(9), "s9 Bold", "Center", g_IssueWatcherPointerHwnds)
+
+    g_IssueWatcherGui := g
+    IssueWatcher_RefreshPanelControls()
+    PositionGuiBottomRight(g, cardW, cardH, cornerR)
+}
+; [END: Issue Watcher Routing]
 

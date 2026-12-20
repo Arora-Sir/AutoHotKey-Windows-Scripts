@@ -647,9 +647,12 @@ IsDualOptionPromptActive() {
 	return g_DualOptionActive
 }
 
+global g_CardPointerHwnds := Map()
+
 DualOption_WM_SETCURSOR(wParam, lParam, msg, hwnd, *) {
-	global g_DualOptionActive, g_DualOptionBtn1Hwnd, g_DualOptionBtn2Hwnd
-	if (g_DualOptionActive && (wParam = g_DualOptionBtn1Hwnd || wParam = g_DualOptionBtn2Hwnd)) {
+	global g_DualOptionActive, g_DualOptionBtn1Hwnd, g_DualOptionBtn2Hwnd, g_CardPointerHwnds
+	if (g_DualOptionActive && (wParam = g_DualOptionBtn1Hwnd || wParam = g_DualOptionBtn2Hwnd))
+		|| (IsObject(g_CardPointerHwnds) && g_CardPointerHwnds.Has(wParam)) {
 		hCursor := DllCall("LoadCursor", "Ptr", 0, "Int", 32649, "Ptr") ; IDC_HAND
 		DllCall("SetCursor", "Ptr", hCursor)
 		return true
@@ -675,6 +678,105 @@ HandleDualOptionLButtonClick() {
 *Del::DismissDualOptionPrompt(true) ;{ <- Dismiss Dual Option Prompt
 ~*LButton::HandleDualOptionLButtonClick() ;{ <- Click Outside to Dismiss Prompt
 #HotIf
+
+
+; -----------------------------------------------------------------------------
+; SHARED MODERN DARK-CARD UI HELPERS (Bottom-Right Responsive Popups)
+; -----------------------------------------------------------------------------
+; Shared by Issue Watcher Routing and future custom dark rounded popups so every
+; card uses matching colors, rounded pills, hand cursors, and DPI-safe placement
+; across both laptop-only and tablet-only displays.
+
+GetMonitorWorkAreaRect(monIndex := 0) {
+	if (monIndex <= 0)
+		monIndex := GetToastTargetMonitor()
+	MonitorGetWorkArea(monIndex, &waLeft, &waTop, &waRight, &waBottom)
+	if (waRight <= waLeft || waBottom <= waTop) {
+		waLeft := 0, waTop := 0, waRight := A_ScreenWidth, waBottom := A_ScreenHeight
+	}
+	return {
+		left: waLeft,
+		top: waTop,
+		right: waRight,
+		bottom: waBottom,
+		w: waRight - waLeft,
+		h: waBottom - waTop,
+	}
+}
+
+ApplyRoundedCorners(hwnd, width, height, radius) {
+	hRgn := DllCall("CreateRoundRectRgn", "Int", 0, "Int", 0, "Int", width + 1, "Int", height + 1, "Int", radius, "Int", radius, "Ptr")
+	DllCall("SetWindowRgn", "Ptr", hwnd, "Ptr", hRgn, "Int", true)
+}
+
+CreateDarkCard(title, cardBg := "161B22", onClose := "") {
+	; -DPIScale keeps pixel math 1:1 with MonitorGetWorkArea on scaled displays.
+	g := Gui("-DPIScale +AlwaysOnTop +ToolWindow -Caption", title)
+	g.MarginX := 0
+	g.MarginY := 0
+	g.BackColor := cardBg
+	if (HasMethod(onClose)) {
+		g.OnEvent("Close", onClose)
+		g.OnEvent("Escape", onClose)
+	}
+	return g
+}
+
+RegisterCardPointer(hwnd) {
+	global g_CardPointerHwnds
+	if (hwnd)
+		g_CardPointerHwnds[hwnd] := true
+}
+
+ClearCardPointers(hwndList) {
+	global g_CardPointerHwnds
+	if !IsObject(hwndList)
+		return
+	for hwnd in hwndList {
+		if g_CardPointerHwnds.Has(hwnd)
+			g_CardPointerHwnds.Delete(hwnd)
+	}
+}
+
+AddCardPill(guiObj, x, y, w, h, label, bgHex, fgHex, onClick := "", radius := 8, fontOpts := "s9 Bold", align := "Center", pointerList := "") {
+	guiObj.SetFont(fontOpts " c" fgHex, "Segoe UI")
+	alignOpt := (align = "Left") ? "" : (align = "Right" ? "Right" : "Center")
+	ctl := guiObj.AddText("x" x " y" y " w" w " h" h " " alignOpt " 0x200 Background" bgHex, label)
+	if (radius > 0)
+		ApplyRoundedCorners(ctl.Hwnd, w, h, radius)
+	if (HasMethod(onClick)) {
+		ctl.OnEvent("Click", onClick)
+		RegisterCardPointer(ctl.Hwnd)
+		if IsObject(pointerList)
+			pointerList.Push(ctl.Hwnd)
+	}
+	return ctl
+}
+
+UpdateCardPillStyle(ctl, label, bgHex, fgHex, fontOpts := "s9 Bold") {
+	ctl.Text := label
+	ctl.Opt("Background" bgHex)
+	ctl.SetFont(fontOpts " c" fgHex, "Segoe UI")
+	WinRedraw(ctl)
+}
+
+PositionGuiBottomRight(guiObj, w, h, cornerR := 16, marginPctX := 0.015, marginPctY := 0.02, activate := true) {
+	wa := GetMonitorWorkAreaRect()
+	marginX := Max(20, Floor(wa.w * marginPctX))
+	marginY := Max(20, Floor(wa.h * marginPctY))
+	finalX := wa.right - w - marginX
+	finalY := wa.bottom - h - marginY
+	if (finalX < wa.left + marginX)
+		finalX := wa.left + marginX
+	if (finalY < wa.top + marginY)
+		finalY := wa.top + marginY
+	showOpts := "x" finalX " y" finalY " w" w " h" h (activate ? "" : " NoActivate")
+	guiObj.Show(showOpts)
+	if (cornerR > 0)
+		ApplyRoundedCorners(guiObj.Hwnd, w, h, cornerR)
+	WinRedraw(guiObj)
+	return {x: finalX, y: finalY}
+}
 
 
 ; -----------------------------------------------------------------------------
