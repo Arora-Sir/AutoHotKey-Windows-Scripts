@@ -50,8 +50,10 @@ Watchdog_OnExit(ExitReason, ExitCode) {
     g_IsWatchdogSessionEnding := true
 }
 
-if !IsObject(WATCHDOG_APPS)
+if !IsSet(WATCHDOG_APPS) || !IsObject(WATCHDOG_APPS)
     WATCHDOG_APPS := [] ; no LocalPaths.ahk / nothing configured -> idle, watches nothing
+if !IsSet(EXPLORER_RESTART_TASKS) || !IsObject(EXPLORER_RESTART_TASKS)
+    EXPLORER_RESTART_TASKS := []
 
 ; PID of the Explorer process that owns the desktop shell. A second explorer.exe (a separate-process folder window) must never be mistaken for it.
 ShellExplorerPid() {
@@ -66,7 +68,7 @@ TrafficMonitorHungCount := 0
 LastExplorerPid := ShellExplorerPid()
 
 ; NOTE: A restart normally takes 4 to 20 seconds, and one CopyClip restart took 149 seconds with nothing recorded to explain it.
-; NOTE: The log holds restarts of apps that were running before, lookups over 5 seconds and passes over 20 seconds.
+; The log records app and task recovery, slow lookups and slow passes.
 WatchdogLog(msg) {
     try {
         DirCreate(A_ScriptDir "\Logs")
@@ -74,13 +76,17 @@ WatchdogLog(msg) {
     }
 }
 WasRunning := Map()
-PreviousPassStart := A_TickCount
+LastAppLaunch := Map()
+LastTaskRequest := Map()
+PendingTaskRearms := Map()
+WatchdogStart := DllCall("GetTickCount64", "UInt64")
+PreviousPassStart := WatchdogStart
 
 Loop
 {
     if (g_IsWatchdogSessionEnding)
         break
-    PassStart := A_TickCount
+    PassStart := DllCall("GetTickCount64", "UInt64")
     SincePrevious := PassStart - PreviousPassStart
     PreviousPassStart := PassStart
     if (SincePrevious > CheckIntervalMs + 20000)
@@ -93,9 +99,9 @@ Loop
         ; Graceful recycle with a cooldown, never a forced kill while Outlook is starting up (see RecycleOutlookGracefully).
         RecycleOutlookGracefully()
         ; Apps that lose their tray icon or hook on an Explorer crash are re-armed through their own scheduled task.
-        if (IsSet(EXPLORER_RESTART_TASKS) && IsObject(EXPLORER_RESTART_TASKS)) {
-            for taskName in EXPLORER_RESTART_TASKS
-                try Run('schtasks.exe /run /tn "' taskName '"', , "Hide")
+        for task in EXPLORER_RESTART_TASKS {
+            taskName := IsObject(task) ? task.name : task
+            PendingTaskRearms[taskName] := true
         }
     }
     else if (currentExplorerPid)
@@ -103,7 +109,31 @@ Loop
         LastExplorerPid := currentExplorerPid
     }
 
-    for index, app in WATCHDOG_APPS
+    for task in EXPLORER_RESTART_TASKS
+    {
+        if (!currentExplorerPid || g_IsWatchdogSessionEnding)
+            break
+        taskName := IsObject(task) ? task.name : task
+        reason := ""
+        if PendingTaskRearms.Has(taskName)
+            reason := "Explorer restarted"
+        else if IsObject(task) && PassStart - WatchdogStart >= 180000 && !FastProcessExist(task.process)
+            reason := task.process " missing"
+        if (!reason || (LastTaskRequest.Has(taskName) && PassStart - LastTaskRequest[taskName] < 90000))
+            continue
+
+        LastTaskRequest[taskName] := DllCall("GetTickCount64", "UInt64")
+        try {
+            result := RunWait('schtasks.exe /run /tn "' taskName '"', , "Hide")
+            WatchdogLog("task " taskName " (" reason "), schtasks exit " result)
+            if (result = 0 && PendingTaskRearms.Has(taskName))
+                PendingTaskRearms.Delete(taskName)
+        } catch Error as err {
+            WatchdogLog("could not request task " taskName ": " err.Message)
+        }
+    }
+
+    for app in WATCHDOG_APPS
     {
         if (g_IsWatchdogSessionEnding)
             break
@@ -115,6 +145,14 @@ Loop
         lookupMs := A_TickCount - lookupStart
         if (lookupMs > 5000)
             WatchdogLog("slow lookup: " appName " took " lookupMs " ms")
+        if (!pid && app.HasOwnProp("retryIntervalMs")) {
+            now := DllCall("GetTickCount64", "UInt64")
+            if (!currentExplorerPid || (!WasRunning.Has(appName) && now - WatchdogStart < app.startupGraceMs)
+                || (LastAppLaunch.Has(appName) && now - LastAppLaunch[appName] < app.retryIntervalMs))
+                continue
+            ; Recheck before asking Explorer to activate a single-instance Store app.
+            pid := ProcessExist(appName)
+        }
         if (pid)
             WasRunning[appName] := true
         else if WasRunning.Get(appName, false)
@@ -124,6 +162,10 @@ Loop
         }
         if !pid
         {
+            if app.HasOwnProp("retryIntervalMs") {
+                LastAppLaunch[appName] := DllCall("GetTickCount64", "UInt64")
+                WatchdogLog("requesting launch of " appName)
+            }
             cmd := app.path
             exeOnly := cmd
             if RegExMatch(cmd, '^"([^"]+)"', &match)
