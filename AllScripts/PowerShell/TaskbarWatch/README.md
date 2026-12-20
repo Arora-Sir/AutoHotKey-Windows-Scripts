@@ -4,7 +4,7 @@ Two small Task Scheduler jobs, both launched through `..\run_silent.exe` so no c
 
 | Task | Script | Privileges | Every | What it does |
 |------|--------|------------|-------|--------------|
-| `TaskbarWatch` | `watch.ps1` | normal user | 15 min | Appends one row to `..\..\Logs\TaskbarWatch\watch.csv`: Logi agent CPU, Explorer PID, new Explorer crashes and hangs, top CPU process, free RAM. Read-only, never stops anything. |
+| `TaskbarWatch` | `watch.ps1` | normal user | 15 min | Appends one row to `..\..\Logs\TaskbarWatch\watch.csv`: Logi agent CPU, Explorer PID, new Explorer crashes and hangs, top CPU process, free RAM, worst disk latency, commit memory used and free. Read-only, never stops anything. |
 | `ShareXHeal` | `sharex_heal.ps1` | highest | 15 min | Restarts ShareX only if it stays above 80% CPU on 2 runs in a row, the PC has been idle 10 minutes or more, and no `ffmpeg` runs. Max 3 restarts per day. Works around ShareX/ShareX#9202. |
 
 ## Install or update
