@@ -9,7 +9,7 @@
 ; Alt+Shift+F4 -> Close specific active program
 ; Alt+Ctrl+F4 -> Close All Programs
 
-; Anydesk ChatGPT CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps Zoom
+; Anydesk ChatGPT CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps YTDownloader Zoom
 
 SendMode("Input") ; Recommended for new scripts due to its superior speed and reliability.
 SetWorkingDir(A_ScriptDir) ; Ensures a consistent starting directory.
@@ -45,6 +45,7 @@ CLoseCurrentlyActiveScreen()
         Case "Wondershare Filmora X.exe": Run("cmd.exe /c taskkill /F /IM WSHelper.exe", , "Hide")
         Case "WhatsApp.Root.exe": Run("cmd.exe /c taskkill /F /IM WhatsApp.Root.exe", , "Hide")
         Case "wps.exe": Run("cmd.exe /c taskkill /F /IM wpscenter.exe & taskkill /F /IM wpscloudsvr.exe", , "Hide")
+        Case "YTDownloader.exe": Run("cmd.exe /c taskkill /F /T /IM YTDownloader.exe", , "Hide")
         Case "Zoom.exe": Run("cmd.exe /c taskkill /F /IM zoom.exe", , "Hide")
         Case "hsscp.exe": Run("cmd.exe /c taskkill /F /IM hsscp.exe", , "Hide") ;HotSpot Sheild
         Case "olk.exe":
@@ -116,6 +117,11 @@ CLoseSpecificPrograms()
     if WinExist("ahk_exe ChatGPT.exe")
     {
         Run("cmd.exe /c taskkill /F /IM ChatGPT.exe", , "Hide")
+    }
+
+    if WinExist("ahk_exe YTDownloader.exe")
+    {
+        Run("cmd.exe /c taskkill /F /T /IM YTDownloader.exe", , "Hide")
     }
 
     if WinExist("ahk_exe IDMan.exe")
