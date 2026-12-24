@@ -9,7 +9,7 @@
 ; Alt+Shift+F4 -> Close specific active program
 ; Alt+Ctrl+F4 -> Close All Programs
 
-; Anydesk CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps Zoom
+; Anydesk ChatGPT ChatGPTClassic CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps YTDownloader Zoom
 
 SendMode("Input") ; Recommended for new scripts due to its superior speed and reliability.
 SetWorkingDir(A_ScriptDir) ; Ensures a consistent starting directory.
@@ -20,14 +20,25 @@ DetectHiddenWindows(true)
 ; Ensures that programs also gets killed from the background processes
 CLoseCurrentlyActiveScreen()
 {
-    Active_ID := WinGetID("A")
-    Active_Process := WinGetProcessName("ahk_id " Active_ID)
+    ; Skip the press when no window is active or the active window closes during the lookup
+    try {
+        Active_ID := WinGetID("A")
+        Active_Process := WinGetProcessName("ahk_id " Active_ID)
+    } catch TargetError {
+        return
+    }
 
     switch Active_Process
     {
         Case "AnyDesk.exe": Run("cmd.exe /c taskkill /F /IM AnyDesk.exe", , "Hide")
+        Case "ChatGPT.exe", "chatgpt.exe": Run("cmd.exe /c taskkill /F /IM ChatGPT.exe", , "Hide")
+        Case "ChatGPT Classic.exe", "chatgpt classic.exe": Run('cmd.exe /c taskkill /F /IM "ChatGPT Classic.exe"', , "Hide")
         Case "CiscoCollabHost.exe": Run("cmd.exe /c taskkill /F /IM Ciscowebexstart.exe & taskkill /F /IM CiscoCollabHost.exe & taskkill /F /IM webexmta.exe & taskkill /F /IM washost.exe & taskkill /F /IM atmgr.exe & taskkill /F /IM webex.exe", , "Hide")
-        Case "ApplicationFrameHost.exe": Run("cmd.exe /c taskkill /F /IM Cortana.exe", , "Hide") ;Cortana
+        Case "ApplicationFrameHost.exe": ;Cortana
+        {
+            Run("cmd.exe /c taskkill /F /IM Cortana.exe", , "Hide")
+            SendCloseTo(Active_ID)
+        }
         Case "Claude.exe", "claude.exe": Run("cmd.exe /c taskkill /F /IM claude.exe", , "Hide")
         Case "Discord.exe": Run("cmd.exe /c taskkill /F /IM Discord.exe", , "Hide")
         Case "IDMan.exe": Run("cmd.exe /c taskkill /F /IM IDMan.exe", , "Hide")
@@ -41,9 +52,18 @@ CLoseCurrentlyActiveScreen()
         Case "Telegram.exe": Run("cmd.exe /c taskkill /F /IM Telegram.exe", , "Hide")
         Case "Unity Hub.exe": Run('cmd.exe /c taskkill /F /IM "Unity Hub.exe"', , "Hide")
         Case "uTorrent.exe": Run("cmd.exe /c taskkill /F /IM uTorrent.exe", , "Hide")
-        Case "Wondershare Filmora X.exe": Run("cmd.exe /c taskkill /F /IM WSHelper.exe", , "Hide")
+        Case "Wondershare Filmora X.exe":
+        {
+            Run("cmd.exe /c taskkill /F /IM WSHelper.exe", , "Hide")
+            SendCloseTo(Active_ID)
+        }
         Case "WhatsApp.Root.exe": Run("cmd.exe /c taskkill /F /IM WhatsApp.Root.exe", , "Hide")
-        Case "wps.exe": Run("cmd.exe /c taskkill /F /IM wpscenter.exe & taskkill /F /IM wpscloudsvr.exe", , "Hide")
+        Case "wps.exe":
+        {
+            Run("cmd.exe /c taskkill /F /IM wpscenter.exe & taskkill /F /IM wpscloudsvr.exe", , "Hide")
+            SendCloseTo(Active_ID)
+        }
+        Case "YTDownloader.exe": Run("cmd.exe /c taskkill /F /T /IM YTDownloader.exe", , "Hide")
         Case "Zoom.exe": Run("cmd.exe /c taskkill /F /IM zoom.exe", , "Hide")
         Case "hsscp.exe": Run("cmd.exe /c taskkill /F /IM hsscp.exe", , "Hide") ;HotSpot Sheild
         Case "olk.exe":
@@ -51,11 +71,14 @@ CLoseCurrentlyActiveScreen()
             WinMinimize("ahk_id " Active_ID)
             return
         }
-        Default:
+        Default: SendCloseTo(Active_ID)
     }
+}
 
-    Send("!{F4}")
-    return
+; Send Alt+F4 only while the target window is still active, so it never closes another window
+SendCloseTo(hwnd) {
+    if WinActive("ahk_id " hwnd)
+        Send("!{F4}")
 }
 
 CLoseAllPrograms()
@@ -105,7 +128,21 @@ CLoseSpecificPrograms()
     {
         Run("cmd.exe /c taskkill /F /IM WhatsApp.exe", , "Hide")
         ; Run cmd.exe /c start WhatsApp.exe ,,Hide
-        return
+    }
+
+    if WinExist("ahk_exe WhatsApp.Root.exe")
+    {
+        Run("cmd.exe /c taskkill /F /IM WhatsApp.Root.exe", , "Hide")
+    }
+
+    if WinExist("ahk_exe ChatGPT.exe")
+    {
+        Run("cmd.exe /c taskkill /F /IM ChatGPT.exe", , "Hide")
+    }
+
+    if WinExist("ahk_exe YTDownloader.exe")
+    {
+        Run("cmd.exe /c taskkill /F /T /IM YTDownloader.exe", , "Hide")
     }
 
     if WinExist("ahk_exe IDMan.exe")
@@ -184,6 +221,7 @@ $!F4:: { ;{ <- Close Currently Active Screen
 	if (!isReady)
 		return
 	CLoseCurrentlyActiveScreen()
+	KeyWait("F4") ; Ignore key repeat so a held F4 closes one window only
 }
 #HotIf
 
