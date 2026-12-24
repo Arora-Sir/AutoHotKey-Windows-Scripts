@@ -9,7 +9,7 @@
 ; Alt+Shift+F4 -> Close specific active program
 ; Alt+Ctrl+F4 -> Close All Programs
 
-; Anydesk CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps Zoom
+; Anydesk ChatGPT CiscoWebx Claude Cortana Discord Filmora HotspotSheild IDM Opera MicrosoftTeams ResilioSync Skype SpeakType Stremio Telegram UnityHub uTorrent wps Zoom
 
 SendMode("Input") ; Recommended for new scripts due to its superior speed and reliability.
 SetWorkingDir(A_ScriptDir) ; Ensures a consistent starting directory.
@@ -26,6 +26,7 @@ CLoseCurrentlyActiveScreen()
     switch Active_Process
     {
         Case "AnyDesk.exe": Run("cmd.exe /c taskkill /F /IM AnyDesk.exe", , "Hide")
+        Case "ChatGPT.exe": Run("cmd.exe /c taskkill /F /IM ChatGPT.exe", , "Hide")
         Case "CiscoCollabHost.exe": Run("cmd.exe /c taskkill /F /IM Ciscowebexstart.exe & taskkill /F /IM CiscoCollabHost.exe & taskkill /F /IM webexmta.exe & taskkill /F /IM washost.exe & taskkill /F /IM atmgr.exe & taskkill /F /IM webex.exe", , "Hide")
         Case "ApplicationFrameHost.exe": Run("cmd.exe /c taskkill /F /IM Cortana.exe", , "Hide") ;Cortana
         Case "Claude.exe", "claude.exe": Run("cmd.exe /c taskkill /F /IM claude.exe", , "Hide")
@@ -105,7 +106,16 @@ CLoseSpecificPrograms()
     {
         Run("cmd.exe /c taskkill /F /IM WhatsApp.exe", , "Hide")
         ; Run cmd.exe /c start WhatsApp.exe ,,Hide
-        return
+    }
+
+    if WinExist("ahk_exe WhatsApp.Root.exe")
+    {
+        Run("cmd.exe /c taskkill /F /IM WhatsApp.Root.exe", , "Hide")
+    }
+
+    if WinExist("ahk_exe ChatGPT.exe")
+    {
+        Run("cmd.exe /c taskkill /F /IM ChatGPT.exe", , "Hide")
     }
 
     if WinExist("ahk_exe IDMan.exe")
