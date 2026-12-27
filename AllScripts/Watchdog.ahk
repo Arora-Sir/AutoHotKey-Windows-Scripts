@@ -64,6 +64,40 @@ ShellExplorerPid() {
     return pid
 }
 
+; Milliseconds since this sign-in's desktop started, or since the watchdog started when that cannot be read.
+; NOTE: startupGraceMs counts from sign-in, so an app that Windows also starts is not launched a second time, and a later reload never restarts the wait.
+SignInAgeMs(now) {
+    global WatchdogStart
+    shellAge := ProcessAgeSeconds(ShellExplorerPid())
+    return (shellAge >= 0) ? shellAge * 1000 : now - WatchdogStart
+}
+
+; Returns the desktop shell's PID when it has loaded moduleName, or when its modules cannot be read, else 0.
+; NOTE: Some apps work from inside Explorer while their own executable exits, so a process lookup would start them again and again.
+; NOTE: An unreadable module list counts as loaded, because a second copy is worse than a late restart.
+ShellModulePid(moduleName) {
+    static entrySize := 1080, nameOffset := 48
+    shellPid := ShellExplorerPid()
+    if (!shellPid)
+        return 0
+    snapshot := DllCall("CreateToolhelp32Snapshot", "UInt", 0x18, "UInt", shellPid, "Ptr") ; TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32
+    if (snapshot = -1)
+        return shellPid
+    entry := Buffer(entrySize, 0)
+    NumPut("UInt", entrySize, entry)
+    found := 0
+    more := DllCall("Module32FirstW", "Ptr", snapshot, "Ptr", entry)
+    if (!more)
+        found := shellPid
+    while (more && !found) {
+        if (StrGet(entry.Ptr + nameOffset, "UTF-16") = moduleName)
+            found := shellPid
+        more := DllCall("Module32NextW", "Ptr", snapshot, "Ptr", entry)
+    }
+    DllCall("CloseHandle", "Ptr", snapshot)
+    return found
+}
+
 TrafficMonitorHungCount := 0
 LastExplorerPid := ShellExplorerPid()
 
@@ -141,17 +175,17 @@ Loop
             continue
         appName := app.name
         lookupStart := A_TickCount
-        pid := FastProcessExist(appName)
+        pid := app.HasOwnProp("shellModule") ? ShellModulePid(app.shellModule) : FastProcessExist(appName)
         lookupMs := A_TickCount - lookupStart
         if (lookupMs > 5000)
             WatchdogLog("slow lookup: " appName " took " lookupMs " ms")
         if (!pid && app.HasOwnProp("retryIntervalMs")) {
             now := DllCall("GetTickCount64", "UInt64")
-            if (!currentExplorerPid || (!WasRunning.Has(appName) && now - WatchdogStart < app.startupGraceMs)
+            if (!currentExplorerPid || (!WasRunning.Has(appName) && SignInAgeMs(now) < app.startupGraceMs)
                 || (LastAppLaunch.Has(appName) && now - LastAppLaunch[appName] < app.retryIntervalMs))
                 continue
             ; Recheck before asking Explorer to activate a single-instance Store app.
-            pid := ProcessExist(appName)
+            pid := app.HasOwnProp("shellModule") ? ShellModulePid(app.shellModule) : ProcessExist(appName)
         }
         if (pid)
             WasRunning[appName] := true

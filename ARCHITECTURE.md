@@ -778,6 +778,11 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
 - **Problem**: One timer pass failed with "Out of memory" while finding a line start, because the code copied up to 512 KB of log text, and the error box then waited for a click.
 - **Decision**: The log tail is parsed only when its size or write time changes, the line start is searched in place, and the text is passed by reference because AutoHotkey copies a string passed by value. `SunshineWatchdog_OnError` logs the failure, shows a short badge and ends only the failed pass, so the timer keeps running.
 
+### 22d. Watchdog Startup Grace (`Watchdog.ahk`)
+- **Problem**: Windows starts some apps minutes after sign-in. The watchdog saw such an app missing and launched it first, so Windows then started a second copy and QuickLook showed "already running".
+- **Decision**: `startupGraceMs` counts from sign-in, taken from the age of the desktop shell process, so a later reload never restarts the wait. Every watched app that Windows also starts has a 10 minute grace. An app already seen running is relaunched at once. `Test_Watchdog.ahk` covers these cases with stand-in apps.
+- **Apps inside Explorer**: `Fences.exe` exits seconds after it starts because Fences runs from inside Explorer, so a process lookup restarted it again and again. An entry with `shellModule` counts as running while Explorer has that module loaded.
+
 ### 23. In-Memory Silent Text Extraction Engine Without Keystrokes (`BasicTasks.ahk`)
 - **Problem**: Simulating keystrokes (`Ctrl+A`, `Ctrl+C`) to copy text from an active input field physically forces the host application to draw a visible selection highlight. In modern multi-process and GPU-composited applications (such as Chromium, Brave, Edge, VS Code, and Slack), the compositor renders that selection before any subsequent keystroke can collapse it. Keyboard hooks across the fleet further delay synthetic key processing, leaving the blue highlight visible on screen for up to a second.
 - **Decision**:

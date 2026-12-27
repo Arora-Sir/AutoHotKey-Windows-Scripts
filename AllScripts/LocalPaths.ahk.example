@@ -36,15 +36,17 @@ else
 
 ; Watchdog: apps to auto-relaunch if they crash or close. Add one entry per app.
 ; Wrap path in quotes if arguments are included (e.g. '"C:\Path\App.exe" --arg').
+; NOTE: Give every app that Windows also starts at sign-in a startupGraceMs, or the watchdog can start a second copy before Windows does.
+; NOTE: Add shellModule for an app that works from inside Explorer while its own executable exits, such as Fences.
 WATCHDOG_APPS := [ {name: "TrafficMonitor.exe", path: "D:\Path\To\TrafficMonitor.exe"}
-				 , {name: "ssn.exe",           path: "C:\Program Files (x86)\Simnet\Simple Sticky Notes\ssn.exe"}
-				 , {name: "Monica.exe",        path: "C:\Program Files\Monica\Monica.exe"}
-				 , {name: "GoogleDriveFS.exe", path: GoogleDrivePath}
-				 , {name: "Fences.exe",        path: '"C:\Program Files (x86)\Stardock\Fences\Fences.exe" /startup'}
+				 , {name: "ssn.exe",           path: "C:\Program Files (x86)\Simnet\Simple Sticky Notes\ssn.exe", startupGraceMs: 600000, retryIntervalMs: 60000}
+				 , {name: "Monica.exe",        path: "C:\Program Files\Monica\Monica.exe", startupGraceMs: 600000, retryIntervalMs: 60000}
+				 , {name: "GoogleDriveFS.exe", path: GoogleDrivePath, startupGraceMs: 600000, retryIntervalMs: 60000}
+				 , {name: "Fences.exe",        path: '"C:\Program Files (x86)\Stardock\Fences\Fences.exe" /startup', startupGraceMs: 600000, retryIntervalMs: 60000, shellModule: "DesktopDock64.dll"}
 				 , {name: "GravityBridge_Python.exe", path: '"D:\Path\To\Your\AllScripts\PythonExes\GravityBridge_Python.exe" "D:\Path\To\Your\Gravity-Bridge\proxy.py"'}
-				 , {name: "CopyClip_Python.exe",      path: '"D:\Path\To\Your\AllScripts\PythonExes\CopyClip_Python.exe" "D:\Path\To\Your\CopyClip\copyclip.py"'}
-				 , {name: "QuickLook.exe",            path: '"C:\Windows\explorer.exe" shell:AppsFolder\YourPublisher.QuickLook_xxxxxxxxxxxxx!Main', startupGraceMs: 180000, retryIntervalMs: 60000}
-				 , {name: "olk.exe",                  path: A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk"} ]
+				 , {name: "CopyClip_Python.exe",      path: '"D:\Path\To\Your\AllScripts\PythonExes\CopyClip_Python.exe" "D:\Path\To\Your\CopyClip\copyclip.py"', startupGraceMs: 600000, retryIntervalMs: 60000}
+				 , {name: "QuickLook.exe",            path: '"C:\Windows\explorer.exe" shell:AppsFolder\YourPublisher.QuickLook_xxxxxxxxxxxxx!Main', startupGraceMs: 600000, retryIntervalMs: 60000}
+				 , {name: "olk.exe",                  path: A_AppData "\Microsoft\Windows\Start Menu\Programs\Startup\Outlook (New Minimized).lnk", startupGraceMs: 600000, retryIntervalMs: 60000} ]
 
 ; Scheduled tasks Watchdog runs after Explorer restarts (a crash drops tray icons and hooks of apps that do not re-register on TaskbarCreated).
 ; Use a task path string for Explorer restarts only. Add a process name to also run the task when the app is missing.
