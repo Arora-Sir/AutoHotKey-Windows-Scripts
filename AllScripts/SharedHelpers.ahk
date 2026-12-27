@@ -644,15 +644,15 @@ DismissDualOptionPrompt(triggerCancelCallback := false) {
 
 IsDualOptionPromptActive() {
 	global g_DualOptionActive
-	return g_DualOptionActive
+	return IsSet(g_DualOptionActive) && g_DualOptionActive
 }
 
 global g_CardPointerHwnds := Map()
 
 DualOption_WM_SETCURSOR(wParam, lParam, msg, hwnd, *) {
 	global g_DualOptionActive, g_DualOptionBtn1Hwnd, g_DualOptionBtn2Hwnd, g_CardPointerHwnds
-	if (g_DualOptionActive && (wParam = g_DualOptionBtn1Hwnd || wParam = g_DualOptionBtn2Hwnd))
-		|| (IsObject(g_CardPointerHwnds) && g_CardPointerHwnds.Has(wParam)) {
+	if (IsSet(g_DualOptionActive) && g_DualOptionActive && (wParam = g_DualOptionBtn1Hwnd || wParam = g_DualOptionBtn2Hwnd))
+		|| (IsSet(g_CardPointerHwnds) && IsObject(g_CardPointerHwnds) && g_CardPointerHwnds.Has(wParam)) {
 		hCursor := DllCall("LoadCursor", "Ptr", 0, "Int", 32649, "Ptr") ; IDC_HAND
 		DllCall("SetCursor", "Ptr", hCursor)
 		return true
@@ -661,7 +661,7 @@ DualOption_WM_SETCURSOR(wParam, lParam, msg, hwnd, *) {
 
 HandleDualOptionLButtonClick() {
 	global g_DualOptionActive, g_DualOptionGui
-	if (g_DualOptionActive && IsSet(g_DualOptionGui) && IsObject(g_DualOptionGui)) {
+	if (IsSet(g_DualOptionActive) && g_DualOptionActive && IsSet(g_DualOptionGui) && IsObject(g_DualOptionGui)) {
 		MouseGetPos(, , &clickedHwnd)
 		try {
 			rootHwnd := DllCall("GetAncestor", "Ptr", clickedHwnd, "UInt", 2, "Ptr") ; GA_ROOT
@@ -777,6 +777,402 @@ PositionGuiBottomRight(guiObj, w, h, cornerR := 16, marginPctX := 0.015, marginP
 	WinRedraw(guiObj)
 	return {x: finalX, y: finalY}
 }
+
+
+; -----------------------------------------------------------------------------
+; SHELL QUOTING, SHORTCUT RESOLUTION, AND SELECTION SUMMARY HELPERS
+; -----------------------------------------------------------------------------
+; Reusable across file-transfer, archive, and automation scripts.
+
+; Single-quotes a string for PowerShell literal evaluation (doubles embedded single quotes).
+PsQuote(str) {
+	return "'" . StrReplace(str, "'", "''") . "'"
+}
+
+; Single-quotes a string for POSIX sh evaluation (replaces ' with '\'' ).
+ShSingleQuote(str) {
+	return "'" . StrReplace(str, "'", "'\''") . "'"
+}
+
+; Verifies remotePath is exactly one safe direct child under parentDir (no traversal, nesting, or control chars).
+ValidateRemoteChildPath(remotePath, parentDir) {
+	cleanParent := RTrim(parentDir, "/")
+	if (remotePath = "" || cleanParent = "")
+		return false
+	if RegExMatch(remotePath, "[\r\n\t\x00-\x1F]")
+		return false
+	prefix := cleanParent . "/"
+	if !(SubStr(remotePath, 1, StrLen(prefix)) == prefix)
+		return false
+	leaf := SubStr(remotePath, StrLen(prefix) + 1)
+	return leaf != "" && leaf != "." && leaf != ".." && !InStr(leaf, "/") && !InStr(leaf, "\")
+}
+
+; Resolves Windows .lnk shortcuts up to maxDepth hops to prevent cycles.
+; Returns {ok, path, wasShortcut, originalPath, reason}. Non-.lnk paths pass through unchanged.
+ResolveShortcutTarget(path, maxDepth := 5) {
+	clean := Trim(path, '"')
+	if (clean = "")
+		return {ok: false, path: "", wasShortcut: false, originalPath: path, reason: "missing_target"}
+
+	current := clean
+	wasShortcut := false
+	visited := Map()
+	visited.CaseSense := false
+	wsh := ""
+	hops := 0
+
+	Loop {
+		SplitPath(current, , , &ext)
+		if (StrLower(ext) != "lnk") {
+			if (DirExist(current) || FileExist(current))
+				return {ok: true, path: current, wasShortcut: wasShortcut, originalPath: clean, reason: ""}
+			return {ok: false, path: "", wasShortcut: wasShortcut, originalPath: clean, reason: "missing_target"}
+		}
+
+		wasShortcut := true
+		if (visited.Has(current) || hops >= maxDepth)
+			return {ok: false, path: "", wasShortcut: true, originalPath: clean, reason: "cycle"}
+		if (!FileExist(current))
+			return {ok: false, path: "", wasShortcut: true, originalPath: clean, reason: "missing_target"}
+
+		visited[current] := true
+		if (!IsObject(wsh)) {
+			try wsh := ComObject("WScript.Shell")
+			catch
+				return {ok: false, path: "", wasShortcut: true, originalPath: clean, reason: "error"}
+		}
+
+		try {
+			shortcut := wsh.CreateShortcut(current)
+			nextTarget := Trim(shortcut.TargetPath, ' "')
+		} catch {
+			return {ok: false, path: "", wasShortcut: true, originalPath: clean, reason: "error"}
+		}
+
+		if (nextTarget = "")
+			return {ok: false, path: "", wasShortcut: true, originalPath: clean, reason: "missing_target"}
+		current := nextTarget
+		hops++
+	}
+}
+
+; Formats a byte count into B, KB, MB, or GB for display.
+FormatByteSize(bytes) {
+	val := Max(0, bytes)
+	if (val < 1024)
+		return Floor(val) . " B"
+	if (val < 1048576)
+		return Format("{:.1f} KB", val / 1024)
+	if (val < 1073741824)
+		return Format("{:.2f} MB", val / 1048576)
+	return Format("{:.2f} GB", val / 1073741824)
+}
+
+; Summarizes selected file/folder paths with item-count and wall-clock caps so large trees never block the UI.
+GetSelectionSummary(paths, maxItems := 2000, maxMs := 300) {
+	fileCount := 0
+	folderCount := 0
+	subfolderCount := 0
+	totalBytes := 0
+	hasFolder := false
+	truncated := false
+	scannedCount := 0
+	startTick := A_TickCount
+
+	for rawPath in paths {
+		clean := Trim(rawPath, '"')
+		if (clean = "")
+			continue
+		if (DirExist(clean)) {
+			folderCount++
+			hasFolder := true
+			if (truncated)
+				continue
+			scanRoot := RTrim(clean, "\") . "\*"
+			Loop Files, scanRoot, "DFR" {
+				scannedCount++
+				if (InStr(A_LoopFileAttrib, "D"))
+					subfolderCount++
+				else {
+					fileCount++
+					totalBytes += A_LoopFileSize
+				}
+				if (scannedCount >= maxItems || (A_TickCount - startTick) >= maxMs) {
+					truncated := true
+					break
+				}
+			}
+		} else if (FileExist(clean)) {
+			fileCount++
+			try totalBytes += FileGetSize(clean)
+		}
+	}
+
+	primaryName := ""
+	if (paths.Length = 1) {
+		trimmedPath := RTrim(Trim(paths[1], '"'), "\")
+		SplitPath(trimmedPath, &primaryName)
+		if (primaryName = "")
+			primaryName := paths[1]
+	}
+
+	return {
+		fileCount: fileCount,
+		folderCount: folderCount,
+		subfolderCount: subfolderCount,
+		totalBytes: totalBytes,
+		displaySize: FormatByteSize(totalBytes),
+		hasFolder: hasFolder,
+		truncated: truncated,
+		primaryName: primaryName
+	}
+}
+
+
+; -----------------------------------------------------------------------------
+; KEYED DARK ACTION CARD (Multi-Pill Bottom-Right Prompt / Live Status Card)
+; -----------------------------------------------------------------------------
+; Built on CreateDarkCard, AddCardPill, and PositionGuiBottomRight so independent
+; cards (keyed by cardId) never collide with g_BadgeGui or g_DualOptionGui.
+; Escape, Delete, and outside-click dismissal are opt-in per card.
+
+global g_ActionCards := Map()
+
+MeasureWrappedTextHeight(guiObj, textCtl, textStr, maxWidthPx) {
+	if (textStr = "")
+		return 0
+	hDC := DllCall("GetDC", "Ptr", guiObj.Hwnd, "Ptr")
+	hFont := SendMessage(0x31, 0, 0, textCtl.Hwnd) ; WM_GETFONT
+	hOldFont := DllCall("SelectObject", "Ptr", hDC, "Ptr", hFont, "Ptr")
+	rect := Buffer(16, 0)
+	NumPut("Int", maxWidthPx, rect, 8)
+	DllCall("DrawTextW", "Ptr", hDC, "WStr", textStr, "Int", -1, "Ptr", rect, "UInt", 0x410 | 0x800) ; DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX
+	measuredH := NumGet(rect, 12, "Int") - NumGet(rect, 4, "Int")
+	DllCall("SelectObject", "Ptr", hDC, "Ptr", hOldFont)
+	DllCall("ReleaseDC", "Ptr", guiObj.Hwnd, "Ptr", hDC)
+	return measuredH
+}
+
+ShowActionCard(cardId, opts) {
+	global g_ActionCards
+
+	CloseActionCard(cardId, false)
+
+	heading          := GetDualOptionProp(opts, "heading", "")
+	detail           := GetDualOptionProp(opts, "detail", "")
+	pills            := GetDualOptionProp(opts, "pills", [])
+	customWidth      := GetDualOptionProp(opts, "width", 440)
+	cardBg           := GetDualOptionProp(opts, "cardBg", "161B22")
+	accentColor      := GetDualOptionProp(opts, "accentColor", "")
+	headingColor     := GetDualOptionProp(opts, "headingColor", "F0F6FC")
+	detailColor      := GetDualOptionProp(opts, "detailColor", "8B949E")
+	activate         := GetDualOptionProp(opts, "activate", false)
+	dismissOnEsc     := GetDualOptionProp(opts, "dismissOnEsc", false)
+	dismissOnOutside := GetDualOptionProp(opts, "dismissOnOutside", false)
+	showCloseBtn     := GetDualOptionProp(opts, "showCloseBtn", false)
+	onCloseBtn       := GetDualOptionProp(opts, "onCloseBtn", "")
+	onCancel         := GetDualOptionProp(opts, "onCancel", "")
+	timeoutSec       := GetDualOptionProp(opts, "timeoutSec", 0)
+	onTimeout        := GetDualOptionProp(opts, "onTimeout", "")
+
+	scale := Max(1.0, A_ScreenDPI / 96.0)
+	s(px) => Floor(px * scale)
+
+	cardW := s(customWidth)
+	padX := s(18)
+	innerW := cardW - (padX * 2)
+	cornerR := s(14)
+	pointerHwnds := []
+
+	g := CreateDarkCard("ActionCard_" . cardId, cardBg)
+
+	curY := 0
+	if (accentColor != "") {
+		g.AddText("x0 y0 w" cardW " h" s(3) " Background" accentColor)
+		curY := s(3)
+	}
+	curY += s(14)
+
+	headW := showCloseBtn ? (innerW - s(34)) : innerW
+	; 0x80 (SS_NOPREFIX) renders literal ampersands in filenames and headings.
+	g.SetFont("s10 Bold c" headingColor, "Segoe UI")
+	headCtl := g.AddText("x" padX " y" curY " w" headW " 0x80 BackgroundTrans", heading)
+	headH := Max(s(22), MeasureWrappedTextHeight(g, headCtl, heading, headW))
+	headCtl.Move(padX, curY, headW, headH)
+
+	if (showCloseBtn) {
+		closeHandler := HasMethod(onCloseBtn)
+			? (*) => (CloseActionCard(cardId, false), onCloseBtn())
+			: (*) => CloseActionCard(cardId, false)
+		AddCardPill(g, cardW - padX - s(26), curY - s(2), s(26), s(24), Chr(0x00D7), "21262D", "C9D1D9", closeHandler, s(7), "s10 Bold", "Center", pointerHwnds)
+	}
+	curY += headH
+
+	detailCtl := ""
+	if (detail != "") {
+		curY += s(6)
+		g.SetFont("s9 c" detailColor, "Segoe UI")
+		detailCtl := g.AddText("x" padX " y" curY " w" innerW " 0x80 BackgroundTrans", detail)
+		detailH := Max(s(18), MeasureWrappedTextHeight(g, detailCtl, detail, innerW))
+		detailCtl.Move(padX, curY, innerW, detailH)
+		curY += detailH
+	}
+
+	if (IsObject(pills) && pills.Length > 0) {
+		curY += s(14)
+		pillGap := s(10)
+		pillCount := pills.Length
+		pillW := Floor((innerW - (pillGap * (pillCount - 1))) / pillCount)
+		pillH := s(36)
+		Loop pillCount {
+			p := pills[A_Index]
+			pText := GetDualOptionProp(p, "text", "OK")
+			pBg := GetDualOptionProp(p, "bg", "1F2E45")
+			pFg := GetDualOptionProp(p, "fg", "E6EDF3")
+			pCb := GetDualOptionProp(p, "onClick", "")
+			pKeepOpen := GetDualOptionProp(p, "keepOpen", false)
+			pillX := padX + ((A_Index - 1) * (pillW + pillGap))
+			clickFn := OnActionCardPillClick.Bind(cardId, pCb, pKeepOpen)
+			AddCardPill(g, pillX, curY, pillW, pillH, pText, pBg, pFg, clickFn, s(9), "s9 Bold", "Center", pointerHwnds)
+		}
+		curY += pillH
+	}
+
+	cardH := curY + s(16)
+	PositionGuiBottomRight(g, cardW, cardH, cornerR, 0.015, 0.02, activate)
+
+	timerFn := ""
+	if (timeoutSec > 0) {
+		timerFn := OnActionCardTimeout.Bind(cardId)
+		SetTimer(timerFn, -(timeoutSec * 1000))
+	}
+
+	g_ActionCards[cardId] := {
+		gui: g,
+		hwnd: g.Hwnd,
+		detailCtl: detailCtl,
+		pointerHwnds: pointerHwnds,
+		dismissOnEsc: dismissOnEsc,
+		dismissOnOutside: dismissOnOutside,
+		onCancel: onCancel,
+		onTimeout: onTimeout,
+		timerFn: timerFn
+	}
+	return g
+}
+
+OnActionCardPillClick(cardId, callback, keepOpen, *) {
+	if (!keepOpen)
+		CloseActionCard(cardId, false)
+	if (HasMethod(callback))
+		callback()
+}
+
+OnActionCardTimeout(cardId) {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !g_ActionCards.Has(cardId))
+		return
+	timeoutCb := g_ActionCards[cardId].onTimeout
+	CloseActionCard(cardId, false)
+	if (HasMethod(timeoutCb))
+		timeoutCb()
+}
+
+UpdateActionCardDetail(cardId, detailText) {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !g_ActionCards.Has(cardId))
+		return false
+	ctl := g_ActionCards[cardId].detailCtl
+	if (!IsObject(ctl))
+		return false
+	if (ctl.Text !== detailText)
+		ctl.Text := detailText
+	return true
+}
+
+CloseActionCard(cardId, triggerCancel := false) {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !g_ActionCards.Has(cardId))
+		return false
+	entry := g_ActionCards[cardId]
+	g_ActionCards.Delete(cardId)
+	if (IsObject(entry.timerFn))
+		SetTimer(entry.timerFn, 0)
+	ClearCardPointers(entry.pointerHwnds)
+	if (IsObject(entry.gui)) {
+		try entry.gui.Destroy()
+	}
+	if (triggerCancel && HasMethod(entry.onCancel))
+		entry.onCancel.Call()
+	return true
+}
+
+IsActionCardActive(cardId) {
+	global g_ActionCards
+	return IsSet(g_ActionCards) && IsObject(g_ActionCards) && g_ActionCards.Has(cardId)
+}
+
+IsAnyActionCardEscDismissable() {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !IsObject(g_ActionCards))
+		return false
+	for , entry in g_ActionCards {
+		if (entry.dismissOnEsc)
+			return true
+	}
+	return false
+}
+
+IsAnyActionCardOutsideDismissable() {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !IsObject(g_ActionCards))
+		return false
+	for , entry in g_ActionCards {
+		if (entry.dismissOnOutside)
+			return true
+	}
+	return false
+}
+
+DismissEscActionCards() {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !IsObject(g_ActionCards))
+		return
+	toClose := []
+	for cardId, entry in g_ActionCards {
+		if (entry.dismissOnEsc)
+			toClose.Push(cardId)
+	}
+	for cardId in toClose
+		CloseActionCard(cardId, true)
+}
+
+HandleActionCardLButtonClick() {
+	global g_ActionCards
+	if (!IsSet(g_ActionCards) || !IsObject(g_ActionCards))
+		return
+	MouseGetPos(, , &clickedHwnd)
+	try rootHwnd := DllCall("GetAncestor", "Ptr", clickedHwnd, "UInt", 2, "Ptr") ; GA_ROOT
+	catch
+		rootHwnd := clickedHwnd
+	toClose := []
+	for cardId, entry in g_ActionCards {
+		if (entry.dismissOnOutside && clickedHwnd != entry.hwnd && rootHwnd != entry.hwnd)
+			toClose.Push(cardId)
+	}
+	for cardId in toClose
+		CloseActionCard(cardId, true)
+}
+
+#HotIf IsAnyActionCardEscDismissable()
+*Esc::DismissEscActionCards() ;{ <- Dismiss Action Card
+*Del::DismissEscActionCards() ;{ <- Dismiss Action Card
+#HotIf
+
+#HotIf IsAnyActionCardOutsideDismissable()
+~*LButton::HandleActionCardLButtonClick() ;{ <- Click Outside to Dismiss Action Card
+#HotIf
 
 
 ; -----------------------------------------------------------------------------

@@ -819,7 +819,7 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
 | `PersonalKeywords.ahk` | Personal hotstrings, snippet expansions, prompt templates, and application launchers | Dynamic string expansions (`:X*:...`), LLM prompt blueprints, `Win+P` (Bitwarden Vault), `Win+Alt+A` (Samsung Notes), `Win+Alt+S` (Notion) |
 | `SunshineDisplayWatchdog.ahk` | Remote streaming display topology & mouse acceleration guard | `Win+Alt+P` (Toggle PC / Tablet Only), `Win+Alt+Shift+P` (Extend / Duplicate), auto mouse speed 20 on Moonlight connect |
 | `Watchdog.ahk` | Generic process health monitor, crash recovery, and Explorer restart detection | Background polling loop auto-relaunching crashed utilities and restoring New Outlook tray presence on Explorer restarts |
-| `WirelessShare.ahk` | Wireless direct file & folder transfers to S24 Ultra & Tab S10 Ultra | `Win+Alt+T` (Push to S24 / cancel active), `Win+Alt+T+T` (Push to Tab S10), left-click tray picker, direct DocumentsUI folder open |
+| `WirelessShare.ahk` | Wireless direct file & folder transfers to S24 Ultra & Tab S10 Ultra | `Win+Alt+T` (Push to S24 / confirm if active or folder), `Win+Alt+T+T` (Push to Tab S10), live transfer card with Cancel Transfer pill, tray picker, direct DocumentsUI folder open |
 | `SharedHelpers.ahk` | Central function library | Named mutexes, debounce engine, bottom-right badges, WASAPI COM mute controls, tray manifests |
 
 ---
@@ -839,28 +839,26 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
 2. **Windows Shell Tooltip Constraint (127-Character Hard Limit)**:
    - Win32 `NOTIFYICONDATAW.szTip` uses a fixed 128-character buffer (`WCHAR szTip[128]`), leaving at most 127 characters plus a null terminator.
    - Strings exceeding 127 characters are truncated mid-sentence by the Windows Shell.
-   - `g_DefaultTrayTip` is strictly constrained to 114 characters across 3 lines:
-     `Wireless Share (S24 & Tab S10 Ultra)`nClick: Choose target for selected files`nWin+Alt+T: S24 | Win+Alt+T+T: Tab S10`.
-   - While a transfer runs, the tooltip updates dynamically to show in-flight progress (`Sending [Item] to [Target]...`nClick or Win+Alt+T to CANCEL`).
+   - `g_DefaultTrayTip` is constrained to 114 characters across 3 lines, and `ClampTrayTip()` hard-caps dynamic tooltips to 127 characters.
+   - While a transfer runs, the tooltip updates to show in-flight progress (`Sending [Item] to [Target]...`nClick or Win+Alt+T for options`) and tray menu item 1 escapes `&` as `&&` so filenames like `R&D Budget.xlsx` render literally.
 
-3. **In-Flight Transfer Cancellation & Process Tree Termination**:
-   - Accidental transfers of large files or sensitive directories can be cancelled immediately without waiting for completion.
-   - Pressing `Win+Alt+T` (or double-tapping) or clicking the tray icon while `g_ActiveTransferPid` is active calls `CancelActiveTransfer()`.
-   - Simply killing the parent PowerShell process leaves the spawned child `adb.exe push` process running in the background.
-   - Cancellation executes `taskkill /PID <PID> /T /F`, forcefully killing both the PowerShell background worker and any child `adb.exe` processes instantly.
-   - Resets state variables, cleans up temporary status files, restores the idle tooltip, and displays an amber cancellation HUD badge (`ShowBottomRightBadge`).
+3. **Live Transfer Card, Safe Cancellation, and Double-Tap Guards**:
+   - Active transfers display a compact persistent dark card (`ShowActionCard("ws_transfer", ...)` in `SharedHelpers.ahk`) with elapsed seconds, a red `Cancel Transfer` pill, and a hide-only `×` button. `Esc`, `Del`, and outside clicks are intentionally ignored so unrelated input never cancels an upload.
+   - Single-tapping `Win+Alt+T`, double-tapping `Win+Alt+T+T`, or clicking the tray icon while a transfer runs never cancels silently and never starts a duplicate transfer to the other device. Instead, `ShowAlreadyTransferringCard()` switches the card to an amber confirmation state (`Cancel Transfer` / `Keep Sending`) with a 10-second revert timer. Double-taps consume the second release via `KeyWait("t")` with a 400ms cooldown and a 600ms post-start ignore window.
+   - Cancellation runs only from the `Cancel Transfer` pill or the tray right-click `Cancel Active Transfer` item. It increments monotonic `g_ActiveTransferId` (preventing stale `CheckTransferDone` timers from corrupting a later transfer), waits for `taskkill /PID <PID> /T /F` to finish, reads `<transferId>|<ip>|<remotePath>` from `-MetaFile`, and runs a safe prefix-guarded `-CleanupRemotePath` call (`^/sdcard/Download/_LaptopTransfers/[^/]+$`) via `SendToDevice_Adb.ps1` to delete only the incomplete item.
+   - `OnExit` never kills a detached in-flight transfer or deletes its temp files during a fleet reload (`Win+Ctrl+Alt+R`).
 
-4. **Focus-Independent Explorer Selection Resolution**:
-   - Clicking a taskbar notification area icon moves window focus to `Shell_TrayWnd` (the Windows taskbar), causing `WinActive("ahk_class CabinetWClass")` to return false.
-   - `GetSelectedFilesOrFolders()` queries all top-level Explorer windows in z-order (`WinGetList("ahk_class CabinetWClass")`) via COM `Shell.Application` for `window.Document.SelectedItems`.
-   - If no items are selected in open Explorer windows, it falls back to parsing file paths from the clipboard.
+4. **Shortcut Dereferencing, Active-Tab Explorer Selection, and Folder Confirmation**:
+   - `GetSelectedFilesOrFolders()` uses `GetExplorerWindowSelection()` to match the active tab in Windows 11 tabbed Explorer via `IShellBrowser.GetWindow()` and `ControlGetHwnd("ShellTabWindowClass1", ...)`, falling back cleanly when unavailable.
+   - Hover detection restricts `SysListView32` checks to controls whose `GA_ROOT` window is `Progman` or `WorkerW`, preventing non-Desktop list views from falling back to stale Desktop selections.
+   - Every candidate path in both `WirelessShare.ahk` (`ResolveShortcutTarget`) and `SendToDevice_Adb.ps1` (`Resolve-ShellShortcut`) resolves `.lnk` shortcuts (cycle-guarded up to 5 hops), deduplicates resolved targets case-insensitively, and warns/skips broken shortcuts rather than pushing raw `.lnk` files.
+   - Whenever any selected item resolves to a folder, every entry point (tray click, tray submenu, `Win+Alt+T`, `Win+Alt+T+T`) opens a 3-button confirmation card (`S24 Ultra (Phone)`, `Tab S10 Ultra (Tablet)`, `Cancel`) with bounded `GetSelectionSummary()` file count and byte size (capped at 2,000 items or 300ms).
 
-5. **Recursive Folder Transfers & Volume Indexing**:
-   - Handled asynchronously via `AllScripts/PowerShell/SendToDevice_Adb.ps1`.
-   - Distinguishes folders using `Test-Path $file -PathType Container`.
-   - Folders are pushed recursively to `/sdcard/Download/_LaptopTransfers/`.
-   - For folders, Android MediaStore is updated via `scan_volume` (`content call --method scan_volume --uri content://media --arg external_primary`) so all nested files are indexed instantly.
-   - Shell notifications on device status bars (`cmd notification post`) are suppressed to avoid notification clutter.
+5. **UTF-8 `-FilesFrom` Transport, Per-Transfer Wrapper Folders, and Recursive Folder Indexing**:
+   - `WirelessShare.ahk` passes resolved paths via a BOM-free UTF-8 `-FilesFrom` list file to `powershell.exe -NoProfile -File SendToDevice_Adb.ps1`, avoiding PowerShell `-Command` expansion, command-line length caps, `$` / backtick / trailing backslash bugs, and PowerShell 5.1 UTF-8 BOM issues. Existing positional `$Files` stays intact for `SendTo` and context-menu callers.
+   - Each transfer lands in a fresh direct child folder inside `/sdcard/Download/_LaptopTransfers/` so sorting `_LaptopTransfers` by Date modified floats the latest transfer to the top while preserving every file's original bytes, embedded metadata, and filesystem `mtime` untouched: single files go to `<BaseName>/<file.ext>` (auto-numbered `<BaseName> (1)/` on repeat, keeping original filename inside), single folders push directly to `<FolderName>/` (no pre-`mkdir` to avoid double-nesting), and multi-item batches go to `<FirstBaseName> (+N more)/`.
+   - `Get-SafeBaseName` strips leading dots (so wrapper folders stay visible on Android), sanitizes illegal characters, handles drive roots, preserves dots inside folder names via `Get-UniqueDestinationFileName -IsDirectory`, and caps wrapper names at 100 characters. `-MetaFile` tracks the wrapper folder so cancellation removes both partial contents and the empty wrapper folder; failed batches remove empty wrapper folders automatically.
+   - `SendToDevice_Adb.ps1` checks Explorer windows before Desktop in its no-argument fallback, uses `Test-Path -LiteralPath` for bracketed filenames, uses `Format-PosixSingleQuote` (`'\''`) for `ls -1`, `mkdir -p`, `scan_file`, legacy MediaScanner broadcasts, and cleanup `rm -rf`, runs `Invoke-MediaIndex` (`scan_file` on the wrapper folder once per transfer, ~1.3s vs ~17.8s for `scan_volume`, with pre-Android 10 fallback), recreates empty leaf subdirectories via `Sync-EmptySubdirectories` (working around `adb push` silently skipping empty folders with exit 0), verifies `test -d` before reporting success, and appends transfer diagnostics to gitignored `AllScripts/Logs/WirelessShare.log`.
 
 6. **Direct DocumentsUI Folder Deep-Linking**:
    - `SendToDevice_Adb.ps1 -OpenOnly` wakes the target device screen (`input keyevent KEYCODE_WAKEUP`) and launches Android's native system file browser:

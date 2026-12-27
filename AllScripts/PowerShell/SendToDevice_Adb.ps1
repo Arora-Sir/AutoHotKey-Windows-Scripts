@@ -45,6 +45,24 @@ param(
     [Parameter(Mandatory = $false)]
     [switch]$OpenOnly,
 
+    [Parameter(Mandatory = $false)]
+    [string]$FilesFrom = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$MetaFile = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$StatusFile = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$TransferId = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$CleanupRemotePath = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$CleanupIp = "",
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Files
 )
@@ -97,6 +115,172 @@ if (-not $targetTailscaleIp -and $Target -notin @("phone", "s24", "s24_ultra")) 
 }
 
 $destFolder = "/sdcard/Download/_LaptopTransfers"
+
+# Writes UTF-8 without BOM so Windows PowerShell 5.1 output parses cleanly in AHK v2.
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Content)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Invoke-MediaIndex {
+    param(
+        [string]$RemoteDir,
+        [string[]]$FallbackFilePaths = @()
+    )
+    $safeDir = Format-PosixSingleQuote $RemoteDir
+    # On Android 10+, scan_file on a directory recursively indexes contents (~1.3s vs ~17.8s for scan_volume).
+    & $adbExe -s $activeIp shell "content call --method scan_file --uri content://media --arg '$safeDir'" 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        return
+    }
+    # Pre-Android 10 fallback when content call scan_file is unavailable.
+    foreach ($fp in $FallbackFilePaths) {
+        $escapedUri = [System.Uri]::EscapeUriString("file://$fp")
+        $safeUri = Format-PosixSingleQuote $escapedUri
+        & $adbExe -s $activeIp shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d '$safeUri'" 2>&1 | Out-Null
+    }
+    if ($FallbackFilePaths.Count -eq 0) {
+        & $adbExe -s $activeIp shell "content call --method scan_volume --uri content://media --arg external_primary" 2>&1 | Out-Null
+    }
+}
+
+function Write-ShareLog {
+    param([string]$Message)
+    try {
+        $logDir = Join-Path (Split-Path -Parent $PSScriptRoot) "Logs"
+        if (-not (Test-Path -LiteralPath $logDir)) {
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        }
+        $logPath = Join-Path $logDir "WirelessShare.log"
+        $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+        Add-Content -LiteralPath $logPath -Value "$stamp [$targetName] $Message" -Encoding UTF8 -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Sync-EmptySubdirectories {
+    param(
+        [string]$LocalDir,
+        [string]$RemoteDir
+    )
+    $allDirs = @(Get-ChildItem -LiteralPath $LocalDir -Directory -Recurse -Force -ErrorAction SilentlyContinue)
+    $leafEmptyDirs = @()
+    foreach ($d in $allDirs) {
+        $children = @(Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue)
+        if ($children.Count -eq 0) {
+            $leafEmptyDirs += $d.FullName
+        }
+    }
+
+    $targets = @()
+    if ($leafEmptyDirs.Count -eq 0) {
+        $targets += $RemoteDir
+    } else {
+        $rootTrim = $LocalDir.TrimEnd('\')
+        foreach ($leaf in $leafEmptyDirs) {
+            $rel = $leaf.Substring($rootTrim.Length).TrimStart('\').Replace('\', '/')
+            if ($rel -ne "") {
+                $targets += "$RemoteDir/$rel"
+            }
+        }
+    }
+
+    $batchSize = 50
+    for ($i = 0; $i -lt $targets.Count; $i += $batchSize) {
+        $end = [Math]::Min($i + $batchSize - 1, $targets.Count - 1)
+        $quotedArgs = @()
+        for ($j = $i; $j -le $end; $j++) {
+            $quotedArgs += ("'" + (Format-PosixSingleQuote $targets[$j]) + "'")
+        }
+        $cmd = "mkdir -p " + ($quotedArgs -join " ")
+        & $adbExe -s $activeIp shell $cmd 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-RemoteDirectoryExists {
+    param([string]$RemoteDir)
+    $quoted = Format-PosixSingleQuote $RemoteDir
+    & $adbExe -s $activeIp shell "test -d '$quoted'" 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Exit-WithStatus {
+    param([int]$Code)
+    if ($StatusFile) {
+        try { Write-Utf8NoBom -Path $StatusFile -Content $Code.ToString() } catch {}
+    }
+    exit $Code
+}
+
+# Escapes a string for insertion inside POSIX sh single quotes ('...').
+function Format-PosixSingleQuote {
+    param([string]$Value)
+    return $Value.Replace("'", "'\''")
+}
+
+# Ensures remotePath is exactly one safe direct child under parentDir.
+function Test-ValidRemoteChildPath {
+    param([string]$RemotePath, [string]$ParentDir)
+    $cleanParent = $ParentDir.TrimEnd('/')
+    if ([string]::IsNullOrEmpty($RemotePath) -or [string]::IsNullOrEmpty($cleanParent)) { return $false }
+    if ($RemotePath -match '[\r\n\t\x00-\x1F]') { return $false }
+    $prefix = "$cleanParent/"
+    if (-not $RemotePath.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $false }
+    $leaf = $RemotePath.Substring($prefix.Length)
+    return ($leaf -ne "" -and $leaf -ne "." -and $leaf -ne ".." -and $leaf -notmatch '[/\\]')
+}
+
+# Resolves .lnk shortcuts up to MaxDepth hops to avoid cycles. Non-.lnk paths pass through.
+function Resolve-ShellShortcut {
+    param([string]$Path, [int]$MaxDepth = 5)
+    $clean = $Path.Trim('"').Trim("'")
+    if ([string]::IsNullOrWhiteSpace($clean)) {
+        return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $false; OriginalPath = $Path; Reason = "missing_target" }
+    }
+
+    $current = $clean
+    $wasShortcut = $false
+    $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $wsh = $null
+    $hops = 0
+
+    while ($true) {
+        $ext = [System.IO.Path]::GetExtension($current)
+        if ($ext -notmatch '^\.lnk$') {
+            if (Test-Path -LiteralPath $current) {
+                return [PSCustomObject]@{ Ok = $true; Path = $current; WasShortcut = $wasShortcut; OriginalPath = $clean; Reason = "" }
+            }
+            return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $wasShortcut; OriginalPath = $clean; Reason = "missing_target" }
+        }
+
+        $wasShortcut = $true
+        if ($visited.Contains($current) -or $hops -ge $MaxDepth) {
+            return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $true; OriginalPath = $clean; Reason = "cycle" }
+        }
+        if (-not (Test-Path -LiteralPath $current)) {
+            return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $true; OriginalPath = $clean; Reason = "missing_target" }
+        }
+
+        [void]$visited.Add($current)
+        try {
+            if ($null -eq $wsh) { $wsh = New-Object -ComObject WScript.Shell }
+            $shortcut = $wsh.CreateShortcut($current)
+            $nextTarget = $shortcut.TargetPath.Trim().Trim('"')
+        } catch {
+            return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $true; OriginalPath = $clean; Reason = "error" }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($nextTarget)) {
+            return [PSCustomObject]@{ Ok = $false; Path = ""; WasShortcut = $true; OriginalPath = $clean; Reason = "missing_target" }
+        }
+        $current = $nextTarget
+        $hops++
+    }
+}
 
 function Show-ToastNotification {
     param([string]$Title, [string]$Message)
@@ -182,13 +366,48 @@ function Get-DynamicIpsFromSefirahDb {
     return $ipList
 }
 
+function Get-SafeBaseName {
+    param(
+        [string]$Path,
+        [bool]$IsContainer
+    )
+    $trimmed = $Path.TrimEnd('\')
+    if ($IsContainer) {
+        $name = [System.IO.Path]::GetFileName($trimmed)
+        if ([string]::IsNullOrEmpty($name)) {
+            $name = ($trimmed.TrimEnd(':') + "_Drive")
+        }
+    } else {
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($trimmed)
+        if ([string]::IsNullOrEmpty($name)) {
+            $name = [System.IO.Path]::GetFileName($trimmed)
+        }
+    }
+    # Strip leading dots so wrapper folders stay visible on Android, and sanitize illegal chars.
+    $name = $name -replace '[\x00-\x1F/\\:*?"<>|]', '_'
+    $name = $name.Trim().TrimStart('.').TrimEnd('.', ' ')
+    if ([string]::IsNullOrEmpty($name)) {
+        $name = "Transfer"
+    }
+    if ($name.Length -gt 100) {
+        $name = $name.Substring(0, 100).TrimEnd('.', ' ')
+    }
+    return $name
+}
+
 function Get-UniqueDestinationFileName {
     param(
         [string]$BaseFileName,
-        [System.Collections.Generic.HashSet[string]]$ExistingNamesSet
+        [System.Collections.Generic.HashSet[string]]$ExistingNamesSet,
+        [switch]$IsDirectory
     )
-    $nameWithoutExt = [System.IO.Path]::GetFileNameWithoutExtension($BaseFileName)
-    $ext = [System.IO.Path]::GetExtension($BaseFileName)
+    if ($IsDirectory) {
+        $nameWithoutExt = $BaseFileName
+        $ext = ""
+    } else {
+        $nameWithoutExt = [System.IO.Path]::GetFileNameWithoutExtension($BaseFileName)
+        $ext = [System.IO.Path]::GetExtension($BaseFileName)
+    }
 
     $prefix = $nameWithoutExt
     $startCounter = 1
@@ -209,75 +428,117 @@ function Get-UniqueDestinationFileName {
     return $candidate
 }
 
-# 1. Resolve Files to Transfer
+# Safe remote partial-file cleanup mode (invoked on transfer cancel)
+if ($CleanupRemotePath) {
+    if (-not (Test-ValidRemoteChildPath -RemotePath $CleanupRemotePath -ParentDir $destFolder)) {
+        Exit-WithStatus 1
+    }
+    if (-not $CleanupIp -or $CleanupIp -notmatch '^\d{1,3}(\.\d{1,3}){3}(:\d{1,5})?$') {
+        Exit-WithStatus 1
+    }
+    if (-not (Test-TcpPortFast $CleanupIp 500)) {
+        Exit-WithStatus 0
+    }
+    & $adbExe connect $CleanupIp 2>&1 | Out-Null
+    $cleanState = (& $adbExe -s $CleanupIp get-state 2>&1) -join ""
+    if ($cleanState -notmatch "device") {
+        Exit-WithStatus 1
+    }
+    $quotedRemote = Format-PosixSingleQuote $CleanupRemotePath
+    & $adbExe -s $CleanupIp shell "rm -rf '$quotedRemote'" 2>&1 | Out-Null
+    Exit-WithStatus $LASTEXITCODE
+}
+
+# 1. Resolve Files to Transfer (with .lnk shortcut dereferencing and deduplication)
 $transferFiles = @()
-if ($Files -and $Files.Count -gt 0) {
-    foreach ($f in $Files) {
-        $cleanPath = $f.Trim('"').Trim("'")
-        if (Test-Path $cleanPath) {
-            $transferFiles += (Resolve-Path $cleanPath).Path
+$seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$skippedShortcuts = @()
+
+function Add-ResolvedCandidate {
+    param([string]$CandidatePath)
+    $res = Resolve-ShellShortcut -Path $CandidatePath
+    if ($res.Ok) {
+        if ($seenPaths.Add($res.Path)) {
+            $script:transferFiles += $res.Path
         }
+    } elseif ($res.WasShortcut) {
+        $script:skippedShortcuts += $res.OriginalPath
     }
 }
 
-# If no files passed as CLI arguments, check active Windows Explorer or Desktop selection via COM
-if ($transferFiles.Count -eq 0) {
+if ($FilesFrom -and (Test-Path -LiteralPath $FilesFrom)) {
+    $lines = [System.IO.File]::ReadAllLines($FilesFrom, [System.Text.Encoding]::UTF8)
+    foreach ($line in $lines) {
+        $trimmedLine = $line.Trim()
+        if ($trimmedLine -ne "") {
+            Add-ResolvedCandidate $trimmedLine
+        }
+    }
+} elseif ($Files -and $Files.Count -gt 0) {
+    foreach ($f in $Files) {
+        Add-ResolvedCandidate $f
+    }
+}
+
+# If no files passed as arguments, check Explorer windows first, then Desktop, then Clipboard
+if (-not $OpenOnly -and $transferFiles.Count -eq 0 -and $skippedShortcuts.Count -eq 0) {
     try {
         $shell = New-Object -ComObject Shell.Application
-        # 1. Check Desktop selection via native Shell COM
-        try {
-            $desktopWin = $shell.Windows().FindWindowSW(0, 0, 8, 0, 1)
-            if ($desktopWin -and $desktopWin.Document -and $desktopWin.Document.SelectedItems()) {
-                foreach ($item in $desktopWin.Document.SelectedItems()) {
-                    $p = $item.Path.Trim('"').Trim("'")
-                    if ($p -and (Test-Path $p) -and ($transferFiles -notcontains $p)) {
-                        $transferFiles += (Resolve-Path $p).Path
+        # 1. Check Explorer windows first so a stale Desktop selection never wins
+        foreach ($window in $shell.Windows()) {
+            try {
+                if ($window.HWND -and $window.Document -and $window.Document.SelectedItems()) {
+                    foreach ($item in $window.Document.SelectedItems()) {
+                        Add-ResolvedCandidate $item.Path
+                    }
+                    if ($transferFiles.Count -gt 0 -or $skippedShortcuts.Count -gt 0) { break }
+                }
+            } catch {}
+        }
+
+        # 2. If Explorer has no selection, fall back to Desktop selection
+        if ($transferFiles.Count -eq 0 -and $skippedShortcuts.Count -eq 0) {
+            try {
+                $desktopWin = $shell.Windows().FindWindowSW(0, 0, 8, 0, 1)
+                if ($desktopWin -and $desktopWin.Document -and $desktopWin.Document.SelectedItems()) {
+                    foreach ($item in $desktopWin.Document.SelectedItems()) {
+                        Add-ResolvedCandidate $item.Path
                     }
                 }
-            }
-        } catch {}
-
-        # 2. If desktop empty, check active Explorer windows
-        if ($transferFiles.Count -eq 0) {
-            foreach ($window in $shell.Windows()) {
-                try {
-                    if ($window.HWND -and $window.Document -and $window.Document.SelectedItems()) {
-                        foreach ($item in $window.Document.SelectedItems()) {
-                            $p = $item.Path.Trim('"').Trim("'")
-                            if ($p -and (Test-Path $p) -and ($transferFiles -notcontains $p)) {
-                                $transferFiles += (Resolve-Path $p).Path
-                            }
-                        }
-                        if ($transferFiles.Count -gt 0) { break }
-                    }
-                } catch {}
-            }
+            } catch {}
         }
     } catch {}
 }
 
 # If still empty, check clipboard for file paths
-if ($transferFiles.Count -eq 0) {
+if (-not $OpenOnly -and $transferFiles.Count -eq 0 -and $skippedShortcuts.Count -eq 0) {
     try {
         Add-Type -AssemblyName System.Windows.Forms
         if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
             foreach ($drop in [System.Windows.Forms.Clipboard]::GetFileDropList()) {
-                if (Test-Path $drop) {
-                    $transferFiles += $drop
-                }
+                Add-ResolvedCandidate $drop
             }
         } elseif ([System.Windows.Forms.Clipboard]::ContainsText()) {
             $text = [System.Windows.Forms.Clipboard]::GetText().Trim()
-            if (Test-Path $text) {
-                $transferFiles += (Resolve-Path $text).Path
+            if ($text -ne "") {
+                Add-ResolvedCandidate $text
             }
         }
     } catch {}
 }
 
 if (-not $OpenOnly -and $transferFiles.Count -eq 0) {
-    Show-ToastNotification "No Files Selected" "Please select a file in Explorer or copy a file to send to $targetName."
-    exit 1
+    if ($skippedShortcuts.Count -gt 0) {
+        $firstBroken = [System.IO.Path]::GetFileName($skippedShortcuts[0])
+        Show-ToastNotification "Shortcut Target Missing" "Skipped broken shortcut ($firstBroken). Nothing sent to $targetName."
+    } else {
+        Show-ToastNotification "No Files Selected" "Please select a file in Explorer or copy a file to send to $targetName."
+    }
+    Exit-WithStatus 1
+}
+
+if (-not $OpenOnly -and $skippedShortcuts.Count -gt 0) {
+    Show-ToastNotification "Skipped Broken Shortcuts" "Skipped $($skippedShortcuts.Count) shortcut(s) with missing target."
 }
 
 # 2. Dual-IP Reachability Probe (Fast 500ms Socket Checks)
@@ -317,7 +578,7 @@ if (-not $activeIp) {
         Start-Process "explorer.exe" -ArgumentList "shell:AppsFolder\shrimqy.Seki-PhoneLink_9yhjgvpvzzxz2!App"
     } catch {}
     Show-ToastNotification "$targetName ADB Offline" "Wireless debugging offline. Opened Sefirah app to share manually."
-    exit 1
+    Exit-WithStatus 1
 }
 
 # 3. Connect ADB and Prepare Destination Directory
@@ -325,10 +586,11 @@ if (-not $activeIp) {
 $state = (& $adbExe -s $activeIp get-state 2>&1) -join ""
 if ($state -notmatch "device") {
     Show-ToastNotification "$targetName Connection Stalled" "Socket responded but ADB state is '$state'. Check device screen."
-    exit 1
+    Exit-WithStatus 1
 }
 
-& $adbExe -s $activeIp shell mkdir -p $destFolder 2>&1 | Out-Null
+$destQuoted = Format-PosixSingleQuote $destFolder
+& $adbExe -s $activeIp shell "mkdir -p '$destQuoted'" 2>&1 | Out-Null
 
 if ($OpenOnly) {
     # Wake up device screen if idle
@@ -340,13 +602,14 @@ if ($OpenOnly) {
         # Fallback to directory VIEW intent
         & $adbExe -s $activeIp shell "am start -a android.intent.action.VIEW -d 'content://com.android.externalstorage.documents/document/primary%3ADownload%2F_LaptopTransfers' -t 'vnd.android.document/directory'" 2>&1 | Out-Null
     }
-    exit 0
+    Exit-WithStatus 0
 }
 
 # 4. Populate In-Memory HashSet for O(1) Non-Destructive Duplicate Detection
 $existingSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$rawFileList = & $adbExe -s $activeIp shell "ls -1 '$destFolder'" 2>$null
-if ($rawFileList) {
+$rawFileList = & $adbExe -s $activeIp shell "ls -1 '$destQuoted'" 2>$null
+$lsSucceeded = ($LASTEXITCODE -eq 0)
+if ($lsSucceeded -and $rawFileList) {
     foreach ($line in $rawFileList) {
         $trimmed = $line.Trim()
         if ($trimmed -ne "") {
@@ -355,44 +618,126 @@ if ($rawFileList) {
     }
 }
 
-# 5. Transfer Files and Trigger Android MediaScanner Broadcast
+# 5. Transfer Items Inside a Fresh Per-Transfer Folder (Preserves Original File Metadata & mtime)
+# Single file -> _LaptopTransfers/<BaseName>/<file.ext>
+# Single folder -> _LaptopTransfers/<FolderName>/ (pushed directly, no double-nesting)
+# Multi-item batch -> _LaptopTransfers/<FirstBaseName> (+N more)/...
 $successCount = 0
 $transferredNames = @()
+$isSingleFolder = ($transferFiles.Count -eq 1 -and (Test-Path -LiteralPath $transferFiles[0] -PathType Container))
 
-foreach ($file in $transferFiles) {
-    $baseName = [System.IO.Path]::GetFileName($file)
-    $uniqueTargetName = Get-UniqueDestinationFileName $baseName $existingSet
-    $transferredNames += $uniqueTargetName
+$firstIsContainer = Test-Path -LiteralPath $transferFiles[0] -PathType Container
+$firstBase = Get-SafeBaseName -Path $transferFiles[0] -IsContainer $firstIsContainer
+if ($transferFiles.Count -eq 1) {
+    $desiredWrapper = $firstBase
+} else {
+    $extraCount = $transferFiles.Count - 1
+    $desiredWrapper = "$firstBase (+$extraCount more)"
+}
 
-    # Push to destination with resolved unique filename
-    $destFilePath = "$destFolder/$uniqueTargetName"
-    $pushOut = & $adbExe -s $activeIp push "$file" "$destFilePath" 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        $successCount++
+$wrapperName = Get-UniqueDestinationFileName -BaseFileName $desiredWrapper -ExistingNamesSet $existingSet -IsDirectory
+$wrapperPath = "$destFolder/$wrapperName"
+$safeWrapper = Format-PosixSingleQuote $wrapperPath
 
-        if (Test-Path $file -PathType Container) {
-            # Directory transfer: scan volume so all media files inside the folder are indexed
-            & $adbExe -s $activeIp shell "content call --method scan_volume --uri content://media --arg external_primary" 2>&1 | Out-Null
+# Record the wrapper folder in MetaFile so cancel removes both partial content and wrapper folder.
+if ($MetaFile -and $lsSucceeded -and (Test-ValidRemoteChildPath -RemotePath $wrapperPath -ParentDir $destFolder)) {
+    try { Write-Utf8NoBom -Path $MetaFile -Content "$TransferId|$activeIp|$wrapperPath" } catch {}
+}
+
+if ($isSingleFolder) {
+    # Do not pre-mkdir for a single folder, or adb push would nest it one level deeper.
+    $pushOut = (& $adbExe -s $activeIp push "$($transferFiles[0])" "$wrapperPath" 2>&1) -join " | "
+    $pushExit = $LASTEXITCODE
+    if ($pushExit -eq 0) {
+        # adb push skips empty folders and exits 0, so recreate empty leaf folders and verify existence.
+        $dirsOk = Sync-EmptySubdirectories -LocalDir $transferFiles[0] -RemoteDir $wrapperPath
+        if ($dirsOk -and (Test-RemoteDirectoryExists -RemoteDir $wrapperPath)) {
+            $successCount = 1
+            $transferredNames += $wrapperName
+            Invoke-MediaIndex -RemoteDir $wrapperPath
+            Write-ShareLog "OK single-folder '$wrapperName' via $routeType ($pushOut)"
         } else {
-            # 1. Modern Android MediaStore scan via content provider (Android 10+ / One UI 6+)
-            $safePath = $destFilePath.Replace("'", "\'")
-            & $adbExe -s $activeIp shell "content call --method scan_file --uri content://media --arg '$safePath'" 2>&1 | Out-Null
-
-            # 2. Legacy MediaScanner broadcast fallback (pre-Android 10)
-            $escapedUri = [System.Uri]::EscapeUriString("file://$destFilePath")
-            & $adbExe -s $activeIp shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "$escapedUri" 2>&1 | Out-Null
+            Write-ShareLog "FAIL single-folder '$wrapperName' dirsOk=$dirsOk push='$pushOut'"
         }
+    } else {
+        Write-ShareLog "FAIL single-folder '$wrapperName' exit=$pushExit push='$pushOut'"
+    }
+} else {
+    & $adbExe -s $activeIp shell "mkdir -p '$safeWrapper'" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        if ($MetaFile -and (Test-Path -LiteralPath $MetaFile)) {
+            try { Remove-Item -LiteralPath $MetaFile -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Write-ShareLog "FAIL mkdir wrapper '$wrapperName' via $routeType"
+        Show-ToastNotification "Transfer Failed" "Failed creating transfer folder on $targetName."
+        Exit-WithStatus 1
+    }
+
+    $innerExistingSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $pushedFileRemotePaths = @()
+    $pushedAnyFolder = $false
+
+    foreach ($file in $transferFiles) {
+        $isDir = Test-Path -LiteralPath $file -PathType Container
+        $trimmedFile = $file.TrimEnd('\')
+        $innerBase = [System.IO.Path]::GetFileName($trimmedFile)
+        if ([string]::IsNullOrEmpty($innerBase)) {
+            $innerBase = ($trimmedFile.TrimEnd(':') + "_Drive")
+        }
+        $uniqueInnerName = Get-UniqueDestinationFileName -BaseFileName $innerBase -ExistingNamesSet $innerExistingSet -IsDirectory:$isDir
+        $destItemPath = "$wrapperPath/$uniqueInnerName"
+
+        $pushOut = (& $adbExe -s $activeIp push "$file" "$destItemPath" 2>&1) -join " | "
+        if ($LASTEXITCODE -eq 0) {
+            if ($isDir) {
+                $dirsOk = Sync-EmptySubdirectories -LocalDir $file -RemoteDir $destItemPath
+                if ($dirsOk -and (Test-RemoteDirectoryExists -RemoteDir $destItemPath)) {
+                    $successCount++
+                    $transferredNames += $uniqueInnerName
+                    $pushedAnyFolder = $true
+                    Write-ShareLog "OK batch-folder '$wrapperName/$uniqueInnerName' via $routeType ($pushOut)"
+                } else {
+                    Write-ShareLog "FAIL batch-folder '$wrapperName/$uniqueInnerName' dirsOk=$dirsOk push='$pushOut'"
+                }
+            } else {
+                $successCount++
+                $transferredNames += $uniqueInnerName
+                $pushedFileRemotePaths += $destItemPath
+                Write-ShareLog "OK file '$wrapperName/$uniqueInnerName' via $routeType"
+            }
+        } else {
+            Write-ShareLog "FAIL item '$wrapperName/$uniqueInnerName' exit=$LASTEXITCODE push='$pushOut'"
+        }
+    }
+
+    if ($successCount -gt 0) {
+        $fallbackList = if ($pushedAnyFolder) { @() } else { $pushedFileRemotePaths }
+        Invoke-MediaIndex -RemoteDir $wrapperPath -FallbackFilePaths $fallbackList
+    }
+
+    # Remove empty wrapper folder if every push inside it failed.
+    if ($successCount -eq 0 -and $lsSucceeded -and (Test-ValidRemoteChildPath -RemotePath $wrapperPath -ParentDir $destFolder)) {
+        & $adbExe -s $activeIp shell "rm -rf '$safeWrapper'" 2>&1 | Out-Null
     }
 }
 
+# Clear meta after transfer finishes so nothing stale remains.
+if ($MetaFile -and (Test-Path -LiteralPath $MetaFile)) {
+    try { Remove-Item -LiteralPath $MetaFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
 # 6. User Feedback via Native Windows Toast
-if ($successCount -eq 1) {
-    Show-ToastNotification "Sent to $targetName ($routeType)" "$($transferredNames[0]) -> Download/_LaptopTransfers"
-    exit 0
-} elseif ($successCount -gt 1) {
-    Show-ToastNotification "Sent to $targetName ($routeType)" "$successCount files transferred -> Download/_LaptopTransfers"
-    exit 0
+if ($successCount -eq 1 -and $isSingleFolder) {
+    Show-ToastNotification "Sent to $targetName ($routeType)" "$wrapperName/ -> Download/_LaptopTransfers"
+    Exit-WithStatus 0
+} elseif ($successCount -eq 1 -and $transferFiles.Count -eq 1) {
+    Show-ToastNotification "Sent to $targetName ($routeType)" "$($transferredNames[0]) -> Download/_LaptopTransfers/$wrapperName/"
+    Exit-WithStatus 0
+} elseif ($successCount -gt 0) {
+    $label = if ($successCount -eq $transferFiles.Count) { "$successCount items" } else { "$successCount/$($transferFiles.Count) items" }
+    Show-ToastNotification "Sent to $targetName ($routeType)" "$label -> Download/_LaptopTransfers/$wrapperName/"
+    Exit-WithStatus 0
 } else {
     Show-ToastNotification "Transfer Failed" "Failed pushing payload to $targetName."
-    exit 1
+    Exit-WithStatus 1
 }
