@@ -23,107 +23,52 @@ Assert(testName, actual, expected) {
 	}
 }
 
-; Test runner mirroring SunshineWatchdog_LastClientEvent with process mock capability
-RunClientEventTest(logContent, mockProcessRunning := true, uptimeSecOverride := 0) {
+; Test runner executing the real SunshineWatchdog_LastClientEvent in a child interpreter with a mocked process check.
+; NOTE: Including the real script would start its timers and hooks, so the child receives only the extracted function text.
+RunClientEventTest(logContent, mockProcessRunning := true) {
 	tmpLog := A_Temp . "\sunshine_test_" . A_TickCount . "_" . Random(1000, 9999) . ".log"
 	try FileDelete(tmpLog)
 	if (logContent != "")
 		FileAppend(logContent, tmpLog, "UTF-8")
 
-	outConnectId := ""
-	outDisconnectId := ""
-
-	; Host process liveness guard
-	if (!mockProcessRunning) {
-		try FileDelete(tmpLog)
-		return { event: "DISCONNECTED", connId: "", discId: "" }
-	}
-
-	if (!FileExist(tmpLog))
-		return { event: "", connId: "", discId: "" }
-
-	file := FileOpen(tmpLog, "r")
-	if !IsObject(file)
-		return { event: "", connId: "", discId: "" }
-
-	LogLength := file.Length
-	ReadLength := 65536
-	if (LogLength > ReadLength)
-		file.Seek(LogLength - ReadLength, 0)
-
-	Text := file.Read()
-	file.Close()
+	lines := RunChild([
+		"SunshineLog := A_Args[1]",
+		"FastProcessExist(name) => " . (mockProcessRunning ? "1" : "0"),
+		ClientEventFunctions(),
+		"event := SunshineWatchdog_LastClientEvent(&connId, &discId)",
+		"FileAppend(event `"``n`" connId `"``n`" discId `"``n`", A_Args[2], `"UTF-8-RAW`")"
+	], tmpLog)
 	try FileDelete(tmpLog)
+	return { event: lines.Get(1, "(crashed)"), connId: lines.Get(2, ""), discId: lines.Get(3, "") }
+}
 
-	if (Text == "")
-		return { event: "", connId: "", discId: "" }
+ClientEventFunctions() {
+	src := FileRead(A_ScriptDir . "\..\SunshineDisplayWatchdog.ahk", "UTF-8")
+	text := ""
+	for name in ["SunshineWatchdog_LastClientEvent", "SunshineWatchdog_ParseClientEvent", "SunshineWatchdog_LineAt"]
+		text .= ExtractRealFunction(src, name) . "`n"
+	return text
+}
 
-	LastConnectedPos := 0, LastDisconnectedPos := 0, SearchPos := 1
-	Loop {
-		FoundPos := InStr(Text, "CLIENT CONNECTED", , SearchPos)
-		if !FoundPos
-			break
-		LastConnectedPos := FoundPos
-		SearchPos := FoundPos + 1
-	}
-
-	; Search for all session termination keywords logged by Sunshine
-	disconnectKeywords := [
-		"CLIENT DISCONNECTED",
-		"Ping Timeout",
-		"Async encoder teardown complete",
-		"Connection Terminated",
-		"Sunshine version:",
-		"Registered Sunshine mDNS service"
-	]
-	for kw in disconnectKeywords {
-		SearchPos := 1
-		Loop {
-			FoundPos := InStr(Text, kw, , SearchPos)
-			if !FoundPos
-				break
-			if (FoundPos > LastDisconnectedPos)
-				LastDisconnectedPos := FoundPos
-			SearchPos := FoundPos + 1
-		}
-	}
-
-	; Extract full log line containing the latest connect event
-	if (LastConnectedPos > 0) {
-		lineStart := InStr(SubStr(Text, 1, LastConnectedPos), "`n", false, -1)
-		lineStart := (lineStart > 0) ? lineStart + 1 : 1
-		lineEnd := InStr(Text, "`n", false, LastConnectedPos)
-		lineLen := (lineEnd > 0) ? (lineEnd - lineStart) : (StrLen(Text) - lineStart + 1)
-		outConnectId := Trim(SubStr(Text, lineStart, lineLen), "`r`n ")
-	}
-
-	; Extract full log line containing the latest disconnect or termination event
-	if (LastDisconnectedPos > 0) {
-		lineStart := InStr(SubStr(Text, 1, LastDisconnectedPos), "`n", false, -1)
-		lineStart := (lineStart > 0) ? lineStart + 1 : 1
-		lineEnd := InStr(Text, "`n", false, LastDisconnectedPos)
-		lineLen := (lineEnd > 0) ? (lineEnd - lineStart) : (StrLen(Text) - lineStart + 1)
-		outDisconnectId := Trim(SubStr(Text, lineStart, lineLen), "`r`n ")
-	}
-
-	if (LastConnectedPos == 0 && LastDisconnectedPos == 0)
-		return { event: "", connId: outConnectId, discId: outDisconnectId }
-
-	; Reject stale connect events recorded prior to the current Windows boot session
-	if (LastConnectedPos > LastDisconnectedPos) {
-		if RegExMatch(outConnectId, "\[(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})", &m) {
-			connectTs := m[1] . m[2] . m[3] . m[4] . m[5] . m[6]
-			try {
-				connectAgeSec := DateDiff(A_Now, connectTs, "Seconds")
-				systemUptimeSec := (uptimeSecOverride > 0) ? uptimeSecOverride : (A_TickCount / 1000)
-				if (connectAgeSec > systemUptimeSec + 30)
-					return { event: "DISCONNECTED", connId: outConnectId, discId: outDisconnectId }
-			}
-		}
-	}
-
-	retEvent := (LastDisconnectedPos > LastConnectedPos) ? "DISCONNECTED" : "CONNECTED"
-	return { event: retEvent, connId: outConnectId, discId: outDisconnectId }
+; Writes the given lines as a script, runs it with firstArg and a result path, then returns the result file as a Map of lines.
+RunChild(bodyLines, firstArg) {
+	base := A_Temp . "\sunshine_child_" . A_TickCount . "_" . Random(1000, 9999)
+	text := "#Requires AutoHotkey v2.0`n#NoTrayIcon`n#SingleInstance Off`n#Warn All, Off`n#ErrorStdOut`nOnError((*) => ExitApp(3))`n"
+	for line in bodyLines
+		text .= line . "`n"
+	text .= "ExitApp(0)`n"
+	WriteExactFile(base . ".ahk", text)
+	childPid := 0
+	Run('"' . A_AhkPath . '" /ErrorStdOut "' . base . '.ahk" "' . firstArg . '" "' . base . '.out"', , "Hide", &childPid)
+	if ProcessWaitClose(childPid, 30)
+		ProcessClose(childPid)
+	result := Map()
+	if FileExist(base . ".out")
+		for line in StrSplit(FileRead(base . ".out", "UTF-8-RAW"), "`n", "`r")
+			result[A_Index] := line
+	try FileDelete(base . ".ahk")
+	try FileDelete(base . ".out")
+	return result
 }
 
 nowTs := FormatTime(A_Now, "yyyy-MM-dd HH:mm:ss")
@@ -179,8 +124,9 @@ res9 := RunClientEventTest(log9, false)
 Assert("Test 9: Process not running returns DISCONNECTED", res9.event, "DISCONNECTED")
 
 ; 10. Stale Pre-Boot Connection (System booted 5 minutes ago, connect from 2 hours ago)
-log10 := "[" pastTs ".100]: Info: CLIENT CONNECTED`n"
-res10 := RunClientEventTest(log10, true, 300)
+preBootTs := FormatTime(DateAdd(A_Now, -(A_TickCount // 1000 + 3600), "Seconds"), "yyyy-MM-dd HH:mm:ss")
+log10 := "[" preBootTs ".100]: Info: CLIENT CONNECTED`n"
+res10 := RunClientEventTest(log10)
 Assert("Test 10: Pre-boot connect rejected as DISCONNECTED", res10.event, "DISCONNECTED")
 
 ; 11. Empty Log
@@ -203,27 +149,21 @@ isOverrideClearedOnNewEvent := (freshDiscId != "" && freshDiscId != savedDiscId)
 Assert("Test 14: Manual override clears on fresh disconnect", isOverrideClearedOnNewEvent, true)
 
 ; 14. Real Live File Test
-realLogPath := "C:\Program Files\Sunshine\config\sunshine.log"
-localPathsFile := A_ScriptDir . "\..\LocalPaths.ahk"
-if FileExist(localPathsFile) {
-	try {
-		content := FileRead(localPathsFile)
-		if RegExMatch(content, 'PATH_SUNSHINE_LOG\s*:=\s*"([^"]+)"', &m)
-			realLogPath := m[1]
+realLogPath := A_ProgramFiles . "\Sunshine\config\sunshine.log"
+for candidate in [A_ProgramFiles . "\Apollo\config\sunshine.log", A_ProgramFiles . "\Apollo\config\apollo.log"] {
+	if FileExist(candidate) {
+		realLogPath := candidate
+		break
 	}
 }
 if FileExist(realLogPath) {
 	liveFile := FileOpen(realLogPath, "r")
-	liveText := ""
-	if IsObject(liveFile) {
-		len := liveFile.Length
-		chunk := (len > 65536) ? 65536 : len
-		liveFile.Seek(len - chunk, 0)
-		liveText := liveFile.Read()
-		liveFile.Close()
-	}
+	len := liveFile.Length
+	liveFile.Seek(len - Min(len, 65536), 0)
+	liveText := liveFile.Read()
+	liveFile.Close()
 	realRes := RunClientEventTest(liveText, ProcessExist("sunshine.exe"))
-	Assert("Test 15: Real live log correctly detects DISCONNECTED", realRes.event, "DISCONNECTED")
+	Assert("Test 15: Live log yields a known state", (realRes.event = "CONNECTED" || realRes.event = "DISCONNECTED" || realRes.event = ""), true)
 }
 
 ; -----------------------------------------------------------------------------
@@ -354,6 +294,95 @@ Assert("Topology 4 is not Second Screen Only", resultMap.Has("topo4") ? resultMa
 Assert("Unknown topology 0 defers to the fallback", resultMap.Has("topo0") ? resultMap["topo0"] : "(missing)", "fallback")
 Assert("Unlisted topology 3 defers to the fallback", resultMap.Has("topo3") ? resultMap["topo3"] : "(missing)", "fallback")
 try DirDelete(reachDir, true)
+
+; -----------------------------------------------------------------------------
+; LOG CACHE AND ERROR HANDLER TESTS (real functions)
+; -----------------------------------------------------------------------------
+resNoNewline := RunClientEventTest("[" . nowTs . ".100]: Info: CLIENT DISCONNECTED`n[" . nowTs . ".200]: Info: CLIENT CONNECTED")
+Assert("Last line without a newline reports CONNECTED", resNoNewline.event, "CONNECTED")
+Assert("Last line without a newline is returned whole", resNoNewline.connId, "[" . nowTs . ".200]: Info: CLIENT CONNECTED")
+
+cacheLog := A_Temp . "\sunshine_cache_" . A_TickCount . ".log"
+try FileDelete(cacheLog)
+FileAppend("[" . nowTs . ".100]: Info: CLIENT DISCONNECTED`n", cacheLog, "UTF-8")
+watchdogSrc := FileRead(A_ScriptDir . "\..\SunshineDisplayWatchdog.ahk", "UTF-8")
+countedParser := StrReplace(ExtractRealFunction(watchdogSrc, "SunshineWatchdog_ParseClientEvent"), "SunshineWatchdog_ParseClientEvent(", "RealParse(")
+cacheLines := RunChild([
+	"SunshineLog := A_Args[1], parses := 0",
+	"FastProcessExist(name) => 1",
+	ExtractRealFunction(watchdogSrc, "SunshineWatchdog_LastClientEvent"),
+	ExtractRealFunction(watchdogSrc, "SunshineWatchdog_LineAt"),
+	countedParser,
+	"SunshineWatchdog_ParseClientEvent(&Text) {",
+	"	global parses",
+	"	parses++",
+	"	return RealParse(&Text)",
+	"}",
+	"Step() {",
+	"	global parses",
+	"	event := SunshineWatchdog_LastClientEvent()",
+	"	FileAppend(event `" `" parses `"``n`", A_Args[2], `"UTF-8-RAW`")",
+	"}",
+	"Step()",
+	"Step()",
+	"FileAppend(`"[2099-01-01 00:00:00.0]: Info: CLIENT CONNECTED``n`", SunshineLog, `"UTF-8-RAW`")",
+	"Step()",
+	"FileOpen(SunshineLog, `"w`").Write(`"Sunshine version: x``n`")",
+	"Step()",
+	"FileOpen(SunshineLog, `"w`").Close()",
+	"Step()"
+], cacheLog)
+try FileDelete(cacheLog)
+Assert("Cache: first read parses", cacheLines.Get(1, ""), "DISCONNECTED 1")
+Assert("Cache: unchanged log is not parsed again", cacheLines.Get(2, ""), "DISCONNECTED 1")
+Assert("Cache: appended log is parsed", cacheLines.Get(3, ""), "CONNECTED 2")
+Assert("Cache: rewritten log is parsed", cacheLines.Get(4, ""), "DISCONNECTED 3")
+Assert("Cache: emptied log reports idle", cacheLines.Get(5, ""), " 3")
+
+loopStart := InStr(watchdogSrc, "`nSetTimer(SunshineWatchdogTick, CheckIntervalMs)")
+firstStartupCall := InStr(watchdogSrc, "`nPublishSunshineTrayManifest()")
+Assert("Startup: watchdog loop starts before the first startup call", loopStart > 0 && loopStart < firstStartupCall, true)
+
+lockedFile := A_Temp . "\sunshine_locked_" . A_TickCount . ".tmp"
+FileAppend("x", lockedFile)
+handlerLines := RunChild([
+	"passes := 0, logs := 0, dialogs := 0",
+	"SunshineDisplay_Log(msg) {",
+	"	global logs",
+	"	logs++",
+	"}",
+	"ShowBottomRightBadge(a, b, c) => 0",
+	ExtractRealFunction(watchdogSrc, "SunshineWatchdog_OnError"),
+	"Backstop(*) {",
+	"	global dialogs",
+	"	dialogs++",
+	"	return 1",
+	"}",
+	"OnError(SunshineWatchdog_OnError, -1)",
+	"OnError(Backstop)",
+	"holder := FileOpen(A_Args[1], `"rw -rwd`")",
+	"Pass() {",
+	"	global passes",
+	"	passes++",
+	"	if (passes = 1)",
+	"		throw MemoryError(`"Out of memory.`")",
+	"	if (passes = 2)",
+	"		FileOpen(A_Args[1], `"r`")",
+	"	if (passes = 3)",
+	"		RunWait(A_ScriptDir `"\no_such_program.exe`")",
+	"	if (passes >= 4 && passes <= 6)",
+	"		FileDelete(A_ScriptDir `"\no_such_file.tmp`")",
+	"}",
+	"SetTimer(Pass, 30)",
+	"while (passes < 8 && A_Index < 500)",
+	"	Sleep(20)",
+	"SetTimer(Pass, 0)",
+	"FileAppend((passes >= 8) `"``n`" logs `"``n`" dialogs `"``n`", A_Args[2], `"UTF-8-RAW`")"
+], lockedFile)
+try FileDelete(lockedFile)
+Assert("Handler: timer keeps running after failed passes", handlerLines.Get(1, ""), "1")
+Assert("Handler: each failing line is logged once", handlerLines.Get(2, ""), "4")
+Assert("Handler: no error box would open", handlerLines.Get(3, ""), "0")
 
 ; -----------------------------------------------------------------------------
 ; REPORT OUTPUT

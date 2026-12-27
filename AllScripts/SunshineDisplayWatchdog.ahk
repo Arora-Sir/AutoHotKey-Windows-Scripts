@@ -45,6 +45,9 @@ LogFile                 := LogsDir "\SunshineDisplayWatchdog.log"
 ManualFlag              := A_Temp "\sunshine_manual_switch.flag"
 QuitFlag                := SunshineScriptsDir "\.session_quit"
 
+; Log a failed step and show a badge instead of a blocking error box, so the watchdog loop never stalls.
+OnError(SunshineWatchdog_OnError)
+
 CheckIntervalMs         := 1500
 MaxFastHours            := 8
 RequiredLogStreak       := 1  ; Reduced from 16 to 1: instant pause/exit restore (under 1.5s)
@@ -84,6 +87,9 @@ g_ExtendTargetLogSize := 0
 g_ExtendConnectTimeoutTicks := 0
 g_ExtendNotesDelayMs := 1200
 
+; Start the watchdog loop before any startup call that can fail, so a failed call never leaves the loop unstarted.
+SetTimer(SunshineWatchdogTick, CheckIntervalMs)
+
 ; Publish manifest for StartupScript master tray integration
 PublishSunshineTrayManifest()
 
@@ -115,9 +121,6 @@ UpdateTrayStatusAndTooltip()
 
 ; Automatically align Simple Sticky Notes to current display mode on startup
 AutoApplyStickyNotesLayout(1500)
-
-; Start background watchdog loop via SetTimer to keep hotkeys and messages fully responsive
-SetTimer(SunshineWatchdogTick, CheckIntervalMs)
 
 ; =============================================================================
 ; HOTKEY BINDINGS
@@ -1026,7 +1029,7 @@ SunshineWatchdogTick() {
 				} else if (topo == 8 || (topo == 0 && IsSecondScreenOnly())) {
 					; In Tablet Only mode the laptop screen is off, so clear MarkerFile without oscillating mouse speed.
 					if FileExist(MarkerFile)
-						FileDelete(MarkerFile)
+						try FileDelete(MarkerFile)
 				}
 				LogDisconnectedStreak := 0
 				OfflineStreak := 0
@@ -1045,7 +1048,7 @@ SunshineWatchdogTick() {
 				SunshineWatchdog_RestoreMouseNormal("Topology Guard: Idle mode (topo=" topo ") enforced speed 10")
 			EnsureAudioRecordingDevice("Microphone Array")
 			if FileExist(MarkerFile)
-				FileDelete(MarkerFile)
+				try FileDelete(MarkerFile)
 		} else if (!isManualGrace && SunshineWatchdog_IsSecondScreenOnlyFor(topo)) {
 			; In Tablet Only mode with no stream events, check Tailscale reachability
 			if SunshineWatchdog_ClientReachable() {
@@ -1092,8 +1095,30 @@ SunshineWatchdogTick() {
 ; HELPER FUNCTIONS (Watchdog & Streaming)
 ; =============================================================================
 
+; Replace the blocking error box with a log line and a short badge, then end the failed thread only.
+; NOTE: Returning 1 ends the thread exactly as clicking OK does, so the next timer pass still runs.
+; NOTE: Report each failing line at most once a minute to keep the log and the screen quiet.
+SunshineWatchdog_OnError(err, mode) {
+	static lastReport := Map()
+	if (mode = "ExitApp")
+		return 0
+	Critical
+	try {
+		SplitPath(err.File, &fileName)
+		place := fileName ":" err.Line
+		if (lastReport.Has(place) && A_TickCount - lastReport[place] < 60000)
+			return 1
+		lastReport[place] := A_TickCount
+		try SunshineDisplay_Log("Step skipped after " Type(err) " at " place " " RegExReplace(err.Message, "\R", " "))
+		try ShowBottomRightBadge("[WATCHDOG] Step Skipped: " Type(err) "`nDetails are in SunshineDisplayWatchdog.log", "7A3B00", 5000)
+	}
+	return 1
+}
+
+; Returns "CONNECTED", "DISCONNECTED" or "" plus the log lines that decided it.
 SunshineWatchdog_LastClientEvent(&outConnectId := "", &outDisconnectId := "") {
 	global SunshineLog
+	static cached := { key: "" }
 	outConnectId := ""
 	outDisconnectId := ""
 
@@ -1105,85 +1130,68 @@ SunshineWatchdog_LastClientEvent(&outConnectId := "", &outDisconnectId := "") {
 		return ""
 
 	file := FileOpen(SunshineLog, "r")
-	if !IsObject(file)
-		return ""
-
-	LogLength := file.Length
-	ReadLength := 262144
-	if (LogLength > ReadLength)
-		file.Seek(LogLength - ReadLength, 0)
-
-	Text := file.Read()
+	logLength := file.Length
+	; Reuse the last parse while the log keeps the same size and write time.
+	logKey := logLength "|" FileGetTime(SunshineLog, "M")
+	seen := cached
+	if (seen.key != logKey) {
+		if (logLength > 262144)
+			file.Seek(logLength - 262144, 0)
+		Text := file.Read()
+		; Never cache an empty read, because a failed disk read also returns "".
+		if (Text = "")
+			return ""
+		seen := SunshineWatchdog_ParseClientEvent(&Text)
+		seen.key := logKey
+		cached := seen
+	}
 	file.Close()
 
-	if (Text = "")
-		return ""
-
-	LastConnectedPos := 0, LastDisconnectedPos := 0, SearchPos := 1
-	Loop {
-		FoundPos := InStr(Text, "CLIENT CONNECTED", , SearchPos)
-		if !FoundPos
-			break
-		LastConnectedPos := FoundPos
-		SearchPos := FoundPos + 1
-	}
-
-	; Search for all session termination keywords logged by Sunshine.
-	disconnectKeywords := [
-		"CLIENT DISCONNECTED",
-		"Ping Timeout",
-		"Async encoder teardown complete",
-		"Connection Terminated",
-		"Sunshine version:",
-		"Registered Sunshine mDNS service"
-	]
-	for kw in disconnectKeywords {
-		SearchPos := 1
-		Loop {
-			FoundPos := InStr(Text, kw, , SearchPos)
-			if !FoundPos
-				break
-			if (FoundPos > LastDisconnectedPos)
-				LastDisconnectedPos := FoundPos
-			SearchPos := FoundPos + 1
-		}
-	}
-
-	; In v2 StartingPos=0 hangs indefinitely as documented in Migration-Notes.md 18.9.
-	; Value -1 is the explicit v2 equivalent searching backward from the end.
-	if (LastConnectedPos > 0) {
-		lineStart := InStr(SubStr(Text, 1, LastConnectedPos), "`n", false, -1)
-		lineStart := (lineStart > 0) ? lineStart + 1 : 1
-		lineEnd := InStr(Text, "`n", false, LastConnectedPos)
-		lineLen := (lineEnd > 0) ? (lineEnd - lineStart) : (StrLen(Text) - lineStart + 1)
-		outConnectId := Trim(SubStr(Text, lineStart, lineLen), "`r`n ")
-	}
-
-	if (LastDisconnectedPos > 0) {
-		lineStart := InStr(SubStr(Text, 1, LastDisconnectedPos), "`n", false, -1)
-		lineStart := (lineStart > 0) ? lineStart + 1 : 1
-		lineEnd := InStr(Text, "`n", false, LastDisconnectedPos)
-		lineLen := (lineEnd > 0) ? (lineEnd - lineStart) : (StrLen(Text) - lineStart + 1)
-		outDisconnectId := Trim(SubStr(Text, lineStart, lineLen), "`r`n ")
-	}
-
-	if (LastConnectedPos = 0 && LastDisconnectedPos = 0)
-		return ""
+	outConnectId := seen.connectId
+	outDisconnectId := seen.disconnectId
 
 	; Reject stale connect events recorded prior to the current Windows boot session.
-	if (LastConnectedPos > LastDisconnectedPos) {
-		if RegExMatch(outConnectId, "\[(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})", &m) {
-			connectTs := m[1] . m[2] . m[3] . m[4] . m[5] . m[6]
-			try {
-				connectAgeSec := DateDiff(A_Now, connectTs, "Seconds")
-				systemUptimeSec := A_TickCount / 1000
-				if (connectAgeSec > systemUptimeSec + 30)
-					return "DISCONNECTED"
-			}
+	if (seen.event = "CONNECTED" && RegExMatch(outConnectId, "\[(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})", &m)) {
+		connectTs := m[1] . m[2] . m[3] . m[4] . m[5] . m[6]
+		try {
+			connectAgeSec := DateDiff(A_Now, connectTs, "Seconds")
+			systemUptimeSec := A_TickCount / 1000
+			if (connectAgeSec > systemUptimeSec + 30)
+				return "DISCONNECTED"
 		}
 	}
 
-	return (LastDisconnectedPos > LastConnectedPos) ? "DISCONNECTED" : "CONNECTED"
+	return seen.event
+}
+
+; Finds the newest connect and disconnect markers in a log tail.
+; NOTE: Take the text by reference, because AutoHotkey copies a string passed by value and the tail is 512 KB in memory.
+SunshineWatchdog_ParseClientEvent(&Text) {
+	connectedPos := InStr(Text, "CLIENT CONNECTED", , -1)
+	disconnectedPos := 0
+	; Every keyword below marks the end of a streaming session.
+	for kw in ["CLIENT DISCONNECTED", "Ping Timeout", "Async encoder teardown complete", "Connection Terminated", "Sunshine version:", "Registered Sunshine mDNS service"]
+		disconnectedPos := Max(disconnectedPos, InStr(Text, kw, , -1))
+
+	event := ""
+	if (connectedPos || disconnectedPos)
+		event := (disconnectedPos > connectedPos) ? "DISCONNECTED" : "CONNECTED"
+
+	return { event: event
+		, connectId: SunshineWatchdog_LineAt(&Text, connectedPos)
+		, disconnectId: SunshineWatchdog_LineAt(&Text, disconnectedPos) }
+}
+
+; Returns the whole log line holding pos, or "" when pos is 0.
+; NOTE: Search backwards in place, because copying the text up to pos costs up to 512 KB per call.
+; NOTE: Occurrence -1 drives the backward search, because a StartingPos of 0 hangs v2 (Migration-Notes.md 18.9).
+SunshineWatchdog_LineAt(&Text, pos) {
+	if (!pos)
+		return ""
+	lineStart := InStr(Text, "`n", false, pos, -1) + 1
+	lineEnd := InStr(Text, "`n", false, pos)
+	lineLen := lineEnd ? lineEnd - lineStart : StrLen(Text) - lineStart + 1
+	return Trim(SubStr(Text, lineStart, lineLen), "`r`n ")
 }
 
 ; Pure parser for the text printed by "tailscale status". Returns true when the clients count as reachable.
