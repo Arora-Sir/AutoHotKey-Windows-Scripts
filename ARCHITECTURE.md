@@ -268,11 +268,10 @@ The AutoHotkey fleet is launched on Windows boot via a dedicated scheduled task 
   - Launching the AHK fleet instantaneously on logon causes tray icons to fail to register with `Shell_NotifyIcon`, display topology queries to return incomplete monitor arrays, and background network checks to throw spurious errors.
   - A 30-second delay (`PT30S`) ensures the entire desktop subsystem has settled before `StartupScript.exe` executes.
 
-- **Elevated Task Creation vs. Standard User Execution (`RunLevel Limited`)**:
+- **Elevated Execution (`RunLevel Highest`)**:
   - Registering or modifying tasks in the Task Scheduler root requires Administrator privileges. Therefore, `Install_Startup_Task.bat` and `setup_startup_task.ps1` self-elevate via PowerShell `Start-Process -Verb RunAs` if executed un-elevated.
-  - The task itself registers with `Principal.RunLevel = Limited` under the user account (`$env:USERNAME`).
-  - Standard user execution is mandatory. Running AutoHotkey elevated causes child applications like ShareX to inherit elevated tokens, breaking standard drag and drop operations. Windows User Interface Privilege Isolation (UIPI) also drops Explorer `TaskbarCreated` broadcast notifications when AutoHotkey runs with elevated integrity.
-  - Applications like code editors and terminal emulators must launch without administrator elevation. When an application runs elevated, standard-integrity AutoHotkey keyboard hooks cannot intercept its keystrokes.
+  - The task itself registers with `Principal.RunLevel = Highest` under the user account (`$env:USERNAME`), so keyboard hooks also reach elevated windows.
+  - Windows User Interface Privilege Isolation (UIPI) blocks most messages from standard processes, so the master explicitly allows `TaskbarCreated`, tray icon and display change messages and its own fleet request message.
   - Helper tools like `WindowSpy.ahk` run as standalone utilities without `#Include SharedHelpers.ahk` to avoid loading fleet message loops. Their theme helpers remain intentionally local.
 
 - **Battery Resilience & Infinite Execution**:
@@ -282,7 +281,11 @@ The AutoHotkey fleet is launched on Windows boot via a dedicated scheduled task 
 
 - **Recompilation & Relaunch Integration**:
   - `build_startup_exe.ps1` checks for the existence of `"AHK Startup Script"` in Task Scheduler.
-  - When invoked with `-Relaunch` (or when triggered via the `StartupScript` submenu's "Recompile & Relaunch" item), it first stops `StartupScript.exe` to release file locks, compiles a fresh binary via `Ahk2Exe`, and triggers `schtasks /run /tn "AHK Startup Script"` to restart the master process seamlessly in the user's active session without command prompt flashes. If the scheduled task is not registered on that machine, it gracefully falls back to `Start-Process`.
+  - Every build compiles to `*.new.exe` first and swaps it in only when `Ahk2Exe` succeeds. The running executable is renamed, which Windows allows, so a build stops no process and a compile error leaves the fleet as it was.
+  - When invoked with `-Relaunch` (or when triggered via the `StartupScript` submenu's "Recompile & Relaunch" item), it sends the registered `AHK_FleetRequest_v1` message to the running master, which reloads itself. This works from a shell that is not elevated. With no master running, it starts the scheduled task, or falls back to `Start-Process` when the task is not registered.
+  - It then asks the new master how many scripts are down until the answer is none, starts it one more time if no launcher process is left, and exits with code 1 if the fleet is not up within 120 seconds. It never reads the launcher log, because reading that file while the master writes it drops lines.
+  - A failed relaunch also shows a bottom-right badge through `scripts/show_badge.ahk`, because the tray runs the build script in a hidden window. The badge takes no focus, closes itself and nothing waits for it.
+  - A master built before this message existed does not answer. The script then stops the task when it is the one running that master, and otherwise asks for one `Win+Ctrl+Alt+R`, because it never starts a second master over an unresponsive one.
 
 ## DRM Video Streaming Mode architecture
 
@@ -764,6 +767,16 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
 ### 22b. Reload All Reliability (`StartupScript.ahk`)
 - **Problem**: `Win+Ctrl+Alt+R` once closed every child and brought the master back, but no child was relaunched. The old instance spent about a minute in `ExitSub` and `ReloadAll` calling `ProcessClose` and `ProcessWaitClose` on already dead PIDs (3 to 10 s per call on this PC). The new instance therefore showed the modal "Could not close the previous instance of this script. Keep waiting?" dialog, which blocks its auto-execute section and the child launch loop.
 - **Decision**: `TerminateChildPid` opens the PID directly, treats "not found" as already gone, verifies the image name so a recycled PID is never terminated, and falls back to `ProcessClose` only when the process cannot be opened. The launch loop is wrapped in try/catch so one failing child cannot abort the rest. `StartupLog` writes timestamped lines to `AllScripts/Logs/StartupScript.log` (capped at 128 KB, rotated to `StartupScript.old.log`) for master start, each child launch, `ReloadAll` and `ExitSub`, so a future stall shows which step it stopped at.
+- **Takeover without AutoHotkey's prompt**: AutoHotkey's own takeover gives the old instance about 2 s to leave, then shows a "Keep waiting?" box. On a busy PC that box opened behind other windows and left no script running. The master therefore uses `#SingleInstance Off` and `TakeOverFromOlderMaster()`, which asks only older copies to close, waits silently for up to 60 s, then terminates a copy that is still alive. If Windows refuses the close request because the older master runs as administrator and the new copy does not, the new copy quits at once and shows a badge, so two fleets never run.
+- **Reload order**: `ReloadAll` starts the newer master first and closes nothing itself, so the scripts keep working until the newer master is up. It never calls `Reload()`, and it ignores a repeat request for 30 s because the build script resends one while the master is busy.
+- **Renamed copies**: a rebuild renames a running executable to `<name>.old<ticks>.exe`, so `TerminateChildPid` accepts that name too. The launch loop also waits up to 5 s for an old copy to close, or the new child would show its own "Keep waiting?" box.
+- **Reload badges**: a good reload shows none. Only a recompile and a failed or partial reload show one, through `scripts/show_badge.ahk`, which runs in its own process. The master runs that helper with `RunPathV2`, never `A_AhkPath`, which in the compiled master starts a second master instead.
+- **One tray icon**: the master has `#NoTrayIcon` and shows its icon only after the takeover, so a reload never shows two fleet icons.
+- **Tests**: `Test_FleetReload.ahk` makes every exit take 5 s and covers takeover, a low integrity copy that must step aside, the reload request, two quick reloads, the status request and a normal exit.
+
+### 22c. Watchdog Memory Failures (`SunshineDisplayWatchdog.ahk`)
+- **Problem**: One timer pass failed with "Out of memory" while finding a line start, because the code copied up to 512 KB of log text, and the error box then waited for a click.
+- **Decision**: The log tail is parsed only when its size or write time changes, the line start is searched in place, and the text is passed by reference because AutoHotkey copies a string passed by value. `SunshineWatchdog_OnError` logs the failure, shows a short badge and ends only the failed pass, so the timer keeps running.
 
 ### 23. In-Memory Silent Text Extraction Engine Without Keystrokes (`BasicTasks.ahk`)
 - **Problem**: Simulating keystrokes (`Ctrl+A`, `Ctrl+C`) to copy text from an active input field physically forces the host application to draw a visible selection highlight. In modern multi-process and GPU-composited applications (such as Chromium, Brave, Edge, VS Code, and Slack), the compositor renders that selection before any subsequent keystroke can collapse it. Keyboard hooks across the fleet further delay synthetic key processing, leaving the blue highlight visible on screen for up to a second.
@@ -783,7 +796,7 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
   2. **Physical behaviour unchanged**: The physical keyboard still runs `CLoseCurrentlyActiveScreen()`, including the tray cleanup and the Outlook close-to-tray rule from section 18. Remote Alt+F4 skips that special handling by design.
   3. **Scoped block**: `#HotIf` is reset right after the handler so `Alt+Shift+F4` and `Alt+Ctrl+F4` keep their old, unconditional behaviour.
   4. **Verification**: SendInput scancode injection against throwaway windows. A control copy of the old logic never closed the window. The new logic closed it in every held-Alt round, which matches an on-screen keyboard with Alt latched, and in nearly every round at Apollo timing.
-  5. **Reload note**: The fleet runs elevated, so a non-elevated shell cannot stop `StartupScript.exe`. Reload with `Win+Ctrl+Alt+R` rather than `build_startup_exe.ps1 -Relaunch` from a normal terminal.
+  5. **Reload note**: The fleet runs elevated, so a non-elevated shell cannot stop `StartupScript.exe`. Reload with `Win+Ctrl+Alt+R` or with `build_startup_exe.ps1 -Relaunch`, which asks the running master to reload itself (see Recompilation & Relaunch Integration).
 
 ---
 

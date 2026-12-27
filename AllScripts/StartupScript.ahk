@@ -28,16 +28,25 @@
 #Requires AutoHotkey v2.0
 SendMode("Input") ; Recommended for new scripts due to its superior speed and reliability.
 SetWorkingDir(A_ScriptDir) ; Ensures a consistent starting directory.
-#SingleInstance force ; Ensures that only the last executed instance of script is running
+; NOTE: AutoHotkey's own takeover shows a "Keep waiting?" box when the older master needs over 2 s to leave.
+; NOTE: That box opens behind other windows on a busy PC, so TakeOverFromOlderMaster() does the takeover without it.
+#SingleInstance Off
+; NOTE: The tray icon stays hidden until the older master has left, so a reload never shows two fleet icons.
+#NoTrayIcon
 DetectHiddenWindows(true)
 ; First line of the diagnostic log (see StartupLog below), written before anything that could block or throw.
-; The "restart=" field is 1 when this process was started by Reload(), which is the case ReloadAll depends on.
-StartupLog("MASTER START pid=" DllCall("GetCurrentProcessId") " compiled=" A_IsCompiled " admin=" A_IsAdmin " restart=" (InStr(DllCall("GetCommandLine", "Str"), "/restart") ? 1 : 0))
+; The "restart=" field is 1 when ReloadAll started this process.
+StartupLog("MASTER START pid=" DllCall("GetCurrentProcessId") " compiled=" A_IsCompiled " admin=" A_IsAdmin " restart=" IsReloadStart())
+; Define Path to AutoHotkey.exe for v1 and v2
+RunPathV1 := FileExist("C:\Program Files\AutoHotkey\AutoHotkeyU64.exe") ? "C:\Program Files\AutoHotkey\AutoHotkeyU64.exe" : (FileExist("C:\Program Files\AutoHotkey\AutoHotkey.exe") ? "C:\Program Files\AutoHotkey\AutoHotkey.exe" : A_AhkPath)
+RunPathV2 := FileExist("C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe") ? "C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe" : "C:\Program Files\AutoHotkey\UX\AutoHotkeyUX.exe"
+TakeOverFromOlderMaster()
 ; Set master tray icon early to prevent showing the default AutoHotkey icon during child startup.
 if FileExist(A_ScriptDir "\..\StartupScript.ico")
 	TraySetIcon(A_ScriptDir "\..\StartupScript.ico")
 else if FileExist(A_ScriptDir "\..\Startup_Script.ico")
 	TraySetIcon(A_ScriptDir "\..\Startup_Script.ico")
+A_IconHidden := false
 ;}
 
 ; Enable dark-mode support for the native tray popup menu (follows Windows' current theme).
@@ -122,11 +131,6 @@ g_CurrentSunshineMouseSpeedItem := ""
 g_ScriptMenus := Map()
 ;}
 
-; Define Path to AutoHotkey.exe for v1 and v2
-RunPathV1 := FileExist("C:\Program Files\AutoHotkey\AutoHotkeyU64.exe") ? "C:\Program Files\AutoHotkey\AutoHotkeyU64.exe" : (FileExist("C:\Program Files\AutoHotkey\AutoHotkey.exe") ? "C:\Program Files\AutoHotkey\AutoHotkey.exe" : A_AhkPath)
-
-RunPathV2 := FileExist("C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe") ? "C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe" : "C:\Program Files\AutoHotkey\UX\AutoHotkeyUX.exe"
-
 ; AUTO-EXECUTE
 ;{-----------------------------------------------
 ;
@@ -192,8 +196,9 @@ for scriptName, script in Scripts {
 		; a genuine duplicate either way.
 		DetectHiddenWindows(true)
 		SetTitleMatchMode(2)
-		if WinExist(script.Path " ahk_class AutoHotkey")
-			try WinClose(script.Path " ahk_class AutoHotkey")
+		; Close every copy, because an interrupted exit can leave more than one behind.
+		for window in WinGetList(script.Path " ahk_class AutoHotkey")
+			try WinClose("ahk_id " window, , 5) ; wait, so the new copy never finds the old one still open
 
 		; Use same AutoHotkey version to run scripts as this current script is using
 		; Required to deal with 'launcher' that was introduced when Autohotkey v2 is installed
@@ -244,8 +249,22 @@ OnMessage(0x404, AHK_NOTIFYICON) ; Hook Events for Tray Icon (used for Tray Icon
 OnMessage(0x7E, AHK_DISPLAYCHANGE) ; Hook Events for Display Change (used for Tray Icon cleanup on resolution change)
 OnMessage(0x0011, Master_WM_QUERYENDSESSION)
 OnMessage(0x0016, Master_WM_ENDSESSION)
+; Let a shell that is not elevated reload this elevated master and check on it, through one message that UIPI is told to pass.
+; NOTE: The message carries only a request number, so a sender can only reload the fleet or count the scripts that are down.
+; NOTE: Registered after the launch loop, so any answer also means that every script has been launched.
+g_FleetRequestMsg := DllCall("RegisterWindowMessage", "Str", "AHK_FleetRequest_v1", "UInt")
+DllCall("User32\ChangeWindowMessageFilterEx", "Ptr", A_ScriptHwnd, "UInt", g_FleetRequestMsg, "UInt", 1, "Ptr", 0) ; MSGFLT_ALLOW := 1
+OnMessage(g_FleetRequestMsg, Master_FleetRequest)
 OnExit(ExitSub)
 StartupLog("AUTO-EXECUTE menu and handlers ready, entering TrayIconRemove(10)")
+if IsReloadStart() {
+	started := 0, wanted := 0
+	for scriptName, script in Scripts
+		if script.Status
+			wanted++, started += (script.HasOwnProp("Pid") && script.Pid) ? 1 : 0
+	if (started < wanted)
+		ShowFleetBadge("[RELOAD] Some Scripts Did Not Start", started " of " wanted " scripts started", "7A3B00", 8000)
+}
 TrayIconRemove(10)
 
 ;
@@ -274,25 +293,109 @@ TrayIconRemove(10)
 ; ItemPos, MenuObj), and this file doesn't need any of that for these specific handlers.
 ;
 ReloadAll(*) {
-	global Scripts
-	reloadStart := A_TickCount
+	static lastStart := 0
 	StartupLog("ReloadAll ENTER")
-	DetectHiddenWindows(true)
-	SetTitleMatchMode(2)
-	for scriptName, script in Scripts {
-		; v2: WinClose() guarded by WinExist() first: see the identical fix/note in the auto-execute child-launch
-		; loop above (Migration-Notes.md section 18.6). TerminateChildPid(script) below remains the real termination
-		; mechanism regardless, this is just the same "let it exit gracefully first" nicety v1 had.
-		if script.Path && WinExist(script.Path " ahk_class AutoHotkey")
-			try WinClose(script.Path " ahk_class AutoHotkey")
-		if script.HasOwnProp("Pid") && script.Pid
-			TerminateChildPid(script)
+	; The build script repeats its request while this master is busy, so one reload must not start two masters.
+	if (lastStart && A_TickCount - lastStart < 30000) {
+		StartupLog("ReloadAll ignored, a newer master is already starting")
+		return
 	}
-	StartupLog("ReloadAll children closed t=" (A_TickCount - reloadStart) "ms, calling Reload()")
-	Sleep(100)
-	Reload()
-	; Reload() returns while the new instance is taking over, a long gap before the next MASTER START line points at a stalled handoff.
-	StartupLog("ReloadAll Reload() returned t=" (A_TickCount - reloadStart) "ms")
+	lastStart := A_TickCount
+	; Start the newer master first, so the scripts keep running until it is up and asks this one to leave.
+	command := '"' A_ScriptFullPath '" reload'
+	if !A_IsCompiled
+		command := '"' A_AhkPath '" "' A_ScriptFullPath '" reload'
+	try Run(command, A_ScriptDir)
+	catch as runErr {
+		lastStart := 0
+		StartupLog("ReloadAll failed: " runErr.Message)
+		ShowFleetBadge("[RELOAD] Reload Failed", "The old scripts are still running", "7A3B00", 8000)
+	}
+}
+
+IsReloadStart() {
+	for argument in A_Args
+		if (argument = "reload")
+			return 1
+	return 0
+}
+
+; Asks every older copy of this master to leave and waits for it without any box.
+; NOTE: Only older copies are asked, so two quick reloads can never close each other and leave nothing running.
+; NOTE: A copy still alive after 60 s is terminated, and this one quits if even that fails, so two fleets never run.
+TakeOverFromOlderMaster() {
+	DetectHiddenWindows(true)
+	previousMatchMode := SetTitleMatchMode(2)
+	myPid := DllCall("GetCurrentProcessId")
+	myStart := ProcessStartTime(myPid)
+	older := Map()
+	for window in WinGetList(A_ScriptFullPath " ahk_class AutoHotkey") {
+		try {
+			pid := WinGetPID(window)
+			if (pid = myPid || ProcessStartTime(pid) > myStart)
+				continue
+			older[pid] := DllCall("OpenProcess", "UInt", 0x100001, "Int", 0, "UInt", pid, "Ptr") ; SYNCHRONIZE | PROCESS_TERMINATE
+			try PostMessage(0x0010, 0, 0, , "ahk_id " window) ; WM_CLOSE
+			catch {
+				if WinExist("ahk_id " window) {
+					; NOTE: Windows refuses this request when the older master runs as administrator and this copy does not.
+					; NOTE: Quit here, because waiting would end in this copy stopping that master and running a second fleet.
+					StartupLog("Takeover: older master " pid " runs with higher rights, so this copy quits")
+					ShowFleetBadge("[RELOAD] Scripts Already Running", "The admin copy stays in charge", "7A3B00", 8000)
+					ExitApp()
+				}
+			}
+		}
+	}
+	SetTitleMatchMode(previousMatchMode)
+	for pid, handle in older {
+		if !handle
+			continue
+		if (DllCall("WaitForSingleObject", "Ptr", handle, "UInt", 60000) != 0) {
+			StartupLog("Takeover: older master " pid " did not leave, terminating it")
+			DllCall("TerminateProcess", "Ptr", handle, "UInt", 1)
+			if (DllCall("WaitForSingleObject", "Ptr", handle, "UInt", 10000) != 0) {
+				StartupLog("Takeover: older master " pid " is still alive, so this copy quits")
+				ExitApp(1)
+			}
+		}
+		DllCall("CloseHandle", "Ptr", handle)
+	}
+}
+
+; Returns the creation time of a process as a FILETIME number, or 0 when it cannot be read.
+ProcessStartTime(pid) {
+	handle := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", pid, "Ptr") ; PROCESS_QUERY_LIMITED_INFORMATION
+	if !handle
+		return 0
+	created := 0, exited := 0, kernel := 0, user := 0
+	DllCall("GetProcessTimes", "Ptr", handle, "Int64*", &created, "Int64*", &exited, "Int64*", &kernel, "Int64*", &user)
+	DllCall("CloseHandle", "Ptr", handle)
+	return created
+}
+
+; Shows a badge from its own process, so it stays on screen while this master is replaced.
+ShowFleetBadge(headline, detail, color, displayMs) {
+	helper := A_ScriptDir "\..\scripts\show_badge.ahk"
+	; NOTE: Never use A_AhkPath here, because in the compiled master it starts a second master instead of the helper.
+	if FileExist(helper) && FileExist(RunPathV2)
+		try Run('"' RunPathV2 '" /ErrorStdOut "' helper '" "' headline '" "' detail '" ' color ' ' displayMs)
+}
+
+; Request 0 reloads the fleet outside the message handler and answers 1 at once.
+; Request 1 answers 1 plus the number of enabled scripts that have no window.
+Master_FleetRequest(request, *) {
+	global Scripts
+	if (request = 0) {
+		SetTimer(ReloadAll, -1)
+		return 1
+	}
+	DetectHiddenWindows(true)
+	down := 0
+	for scriptName, script in Scripts
+		if script.Status && !(script.HasOwnProp("Pid") && script.Pid && WinExist("ahk_class AutoHotkey ahk_pid " script.Pid))
+			down++
+	return 1 + down
 }
 
 ; Terminates one managed child by PID and waits up to 1 s for it to exit, replacing ProcessClose plus ProcessWaitClose.
@@ -314,12 +417,13 @@ TerminateChildPid(script) {
 		return
 	}
 	expectedExe := (SubStr(script.Path, -4) = ".exe") ? script.Path : script.RunPath
-	SplitPath(expectedExe, &expectedName)
+	SplitPath(expectedExe, &expectedName, , , &expectedStem)
 	nameBuf := Buffer(2048, 0)
 	nameLen := 1024
 	if DllCall("QueryFullProcessImageNameW", "Ptr", hProc, "UInt", 0, "Ptr", nameBuf, "UInt*", &nameLen) {
 		SplitPath(StrGet(nameBuf, nameLen, "UTF-16"), &actualName)
-		if (actualName != expectedName) {
+		; A rebuild renames a running executable to <name>.old<ticks>.exe, and that copy still has to be closed.
+		if (actualName != expectedName && !RegExMatch(actualName, "i)^\Q" expectedStem "\E\.old\d+\.exe$")) {
 			DllCall("CloseHandle", "Ptr", hProc)
 			return
 		}
@@ -332,6 +436,7 @@ TerminateChildPid(script) {
 ; Recompiles StartupScript.exe via build_startup_exe.ps1 in background.
 ; Relaunches fresh binary via Task Scheduler to prevent self-locking.
 MenuRecompileStartup(*) {
+	ShowFleetBadge("[BUILD] Recompiling", "The reload starts when the build is done", "0D4F8B", 4000)
 	buildScript := A_ScriptDir "\..\build_startup_exe.ps1"
 	Run('powershell.exe -WindowStyle Hidden -ExecutionPolicy Bypass -File "' buildScript '" -Relaunch', , "Hide")
 }
@@ -454,6 +559,8 @@ TrayTipBuild() {
 ; v2: OnExit callbacks receive (ExitReason, ExitCode) as real parameters now.
 ExitSub(ExitReason, ExitCode) {
 	global Scripts
+	; NOTE: A second close request would otherwise end AutoHotkey in the middle of this cleanup and orphan the remaining scripts.
+	Critical
 	exitStart := A_TickCount
 	StartupLog("ExitSub ENTER reason=" ExitReason)
 	DetectHiddenWindows(true)

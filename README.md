@@ -55,7 +55,7 @@ Once your local paths are configured, compile and register the fleet:
 Windows Task Scheduler launches compiled binaries (`StartupScript.exe` and `WirelessShare.exe`), not bare `.ahk` files. Both are compiled via `build_startup_exe.ps1`:
 
 - **Recompile Command**: Run `.\build_startup_exe.ps1 -Relaunch` (or click **"Recompile & Relaunch"** under Additional Scripts -> StartupScript in the tray menu).
-- **Safe Recompilation**: Automatically terminates running `StartupScript.exe` and `WirelessShare.exe` processes to release file locks, compiles fresh binaries via `Ahk2Exe`, and restarts the fleet seamlessly via Task Scheduler.
+- **Safe Recompilation**: Compiles each executable beside the running one and swaps it in only when the compile succeeds, then asks the running fleet to reload and waits until every script is up. It works from a normal terminal and never force-stops a process.
 - **Process Decoupling**: Windows 11 manages notification area icons strictly by executable file path. Compiling `WirelessShare.exe` grants it an independent executable identity, allowing it to sit in the taskbar overflow menu (`^`) while the master `StartupScript.exe` shutdown/hibernate indicator stays pinned to the main taskbar.
 - **Child Script Edits**: Managed child scripts running under AutoHotkey64 require only an instant fleet reload (`Win+Ctrl+Alt+R` or click **"Reload All"** under Additional Scripts -> StartupScript).
 
