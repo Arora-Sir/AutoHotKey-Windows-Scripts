@@ -29,6 +29,7 @@ The fleet runs under AutoHotkey v2.0. Every script starts with `#Requires AutoHo
 | `AllScripts/Tests/Test_SunshineWatchdog.ahk` | Automated Test Suite | Standalone test runner | Validates 48 test cases covering stream event parsing, process dormancy guards, uptime freshness, and Tailscale client reachability parsing with zero external network or process dependencies. |
 | `AllScripts/Tests/Test_FastProcessExist.ahk` | Automated Test Suite | Standalone test runner | Validates `FastProcessExist` against a spawned `ping.exe` (detect, exact PID kill, relaunch, absent name, parity with the built-in call). |
 | `AllScripts/Tests/Test_WirelessShare.ahk` | Automated Test Suite | Standalone test runner | Headless unit tests for `ResolveShortcutTarget`, `FormatByteSize`, bounded `GetSelectionSummary`, `PsQuote`, `ShSingleQuote`, and `ValidateRemoteChildPath` (33 assertions, zero ADB calls). |
+| `AllScripts/Tests/Test_ClosePrograms.ahk` | Automated Test Suite | Standalone test runner | Checks the `Alt+F4` close dispatch with stand-ins (7 assertions, no hotkey registered, no key sent, no app closed). |
 
 ---
 
