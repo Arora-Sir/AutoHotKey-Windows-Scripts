@@ -780,7 +780,7 @@ Architectural decisions in this fleet prioritize reliability, non-blocking respo
 
 ### 22d. Watchdog Startup Grace (`Watchdog.ahk`)
 - **Problem**: Windows starts some apps minutes after sign-in. The watchdog saw such an app missing and launched it first, so Windows then started a second copy and QuickLook showed "already running".
-- **Decision**: `startupGraceMs` counts from sign-in, taken from the age of the desktop shell process, so a later reload never restarts the wait. Every watched app that Windows also starts has a 10 minute grace. An app already seen running is relaunched at once. `Test_Watchdog.ahk` covers these cases with stand-in apps.
+- **Decision**: `startupGraceMs` counts from sign-in, taken from the age of the desktop shell process, so a later reload never restarts the wait. Every watched app that Windows also starts has a 10 minute grace. An app already seen running is relaunched at once. The missing-process check for `EXPLORER_RESTART_TASKS` uses the same `SignInAgeMs` 3 minute check, so a mid-session reload does not restart the wait. `Test_Watchdog.ahk` covers these cases with stand-in apps.
 - **Apps inside Explorer**: `Fences.exe` exits seconds after it starts because Fences runs from inside Explorer, so a process lookup restarted it again and again. An entry with `shellModule` counts as running while Explorer has that module loaded.
 
 ### 23. In-Memory Silent Text Extraction Engine Without Keystrokes (`BasicTasks.ahk`)

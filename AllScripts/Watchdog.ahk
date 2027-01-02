@@ -151,7 +151,7 @@ Loop
         reason := ""
         if PendingTaskRearms.Has(taskName)
             reason := "Explorer restarted"
-        else if IsObject(task) && PassStart - WatchdogStart >= 180000 && !FastProcessExist(task.process)
+        else if IsObject(task) && SignInAgeMs(PassStart) >= 180000 && !FastProcessExist(task.process)
             reason := task.process " missing"
         if (!reason || (LastTaskRequest.Has(taskName) && PassStart - LastTaskRequest[taskName] < 90000))
             continue
