@@ -188,7 +188,7 @@ Run these diagnostic commands to verify workstation health:
    ```powershell
    Get-Process -Name 'AutoHotkey*', 'StartupScript*', 'WirelessShare*' | Format-Table Id, ProcessName
    ```
-   Expect exactly 11 AutoHotkey64 child processes, 1 StartupScript master process, and 1 WirelessShare process (13 processes total).
+   Expect exactly 11 AutoHotkey64 child processes, 1 StartupScript master process, and 1 WirelessShare process (13 processes total, plus any local-only scripts listed in gitignored `AllScripts\StartupScript.txt`).
 
 2. **Verify live mouse speed**:
    ```powershell

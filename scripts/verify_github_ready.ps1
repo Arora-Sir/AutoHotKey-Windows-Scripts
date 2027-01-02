@@ -74,36 +74,75 @@ if (Test-Path $cleanDashesScript) {
 }
 
 # 5. Security and secret leak audit
-Write-Host "[5/6] Auditing diff for secrets and private paths..." -ForegroundColor Yellow
-$gitDiff = git diff HEAD
-$leakFound = $false
+Write-Host "[5/6] Auditing added lines, untracked files, and hook setup..." -ForegroundColor Yellow
+$hooksPath = (git config --get core.hooksPath 2>$null)
+if ($hooksPath -ne ".githooks") {
+    Write-Host "  FAIL: git core.hooksPath is '$hooksPath' (expected '.githooks')" -ForegroundColor Red
+    $Passed = $false
+}
 
+$rawDiff = git diff HEAD
+$addedLines = ($rawDiff -split "`r?`n" | Where-Object { $_ -match '^\+' -and $_ -notmatch '^\+\+\+ ' }) -join "`n"
+$changedNames = @(git diff --name-only HEAD) + @(git ls-files --others --exclude-standard) | Where-Object { $_ } | Select-Object -Unique
+$untrackedFiles = @(git ls-files --others --exclude-standard) | Where-Object { $_ }
+$binaryExts = @(".exe", ".ico", ".png", ".jpg", ".jpeg", ".chm", ".zip", ".gz", ".pdf")
+
+$leakFound = $false
 $userPattern = [regex]::Escape($env:USERNAME)
 $computerPattern = [regex]::Escape($env:COMPUTERNAME)
 
-if ($gitDiff -match "C:\\Users\\[^\\\/`"]+\\") {
-    Write-Host "  FAIL: Hardcoded C:\Users\ path found in diff" -ForegroundColor Red
+if ($addedLines -match "C:\\Users\\[^\\\/`"]+\\") {
+    Write-Host "  FAIL: Hardcoded C:\Users\ path found in added lines" -ForegroundColor Red
     $leakFound = $true
 }
 
-if ($env:USERNAME -and ($gitDiff -match $userPattern)) {
-    Write-Host "  FAIL: Machine username ('$($env:USERNAME)') found in diff" -ForegroundColor Red
+if ($env:USERNAME -and ($addedLines -match $userPattern)) {
+    Write-Host "  FAIL: Machine username ('$($env:USERNAME)') found in added lines" -ForegroundColor Red
     $leakFound = $true
 }
 
-if ($env:COMPUTERNAME -and ($gitDiff -match $computerPattern)) {
-    Write-Host "  FAIL: Machine computer name ('$($env:COMPUTERNAME)') found in diff" -ForegroundColor Red
+if ($env:COMPUTERNAME -and ($addedLines -match $computerPattern)) {
+    Write-Host "  FAIL: Machine computer name ('$($env:COMPUTERNAME)') found in added lines" -ForegroundColor Red
     $leakFound = $true
 }
 
-# Check for personal Tailscale IP pattern in diff
-if ($gitDiff -match "100\.\d{1,3}\.\d{1,3}\.\d{1,3}") {
-    Write-Host "  FAIL: Personal Tailscale IP found in diff" -ForegroundColor Red
+# Check for numeric Tailscale CGNAT IP addresses in added lines
+if ($addedLines -match "100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}") {
+    Write-Host "  FAIL: Numeric Tailscale IP found in added lines" -ForegroundColor Red
     $leakFound = $true
+}
+
+$denyListPath = Join-Path $RepoRoot ".githooks\private-patterns.local"
+if (Test-Path $denyListPath) {
+    $denyPatterns = Get-Content -LiteralPath $denyListPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }
+    foreach ($pat in $denyPatterns) {
+        foreach ($name in $changedNames) {
+            if ([regex]::IsMatch($name, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                Write-Host "  FAIL: Changed/untracked filename '$name' matches local private denylist" -ForegroundColor Red
+                $leakFound = $true
+            }
+        }
+        if ($addedLines -and [regex]::IsMatch($addedLines, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            Write-Host "  FAIL: Added diff lines match local private denylist" -ForegroundColor Red
+            $leakFound = $true
+        }
+        foreach ($uf in $untrackedFiles) {
+            $ext = [System.IO.Path]::GetExtension($uf).ToLowerInvariant()
+            if ($binaryExts -contains $ext) { continue }
+            $fullUf = Join-Path $RepoRoot $uf
+            if (Test-Path $fullUf) {
+                $ufContent = Get-Content -LiteralPath $fullUf -Raw -ErrorAction SilentlyContinue
+                if ($ufContent -and [regex]::IsMatch($ufContent, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                    Write-Host "  FAIL: Untracked file '$uf' matches local private denylist" -ForegroundColor Red
+                    $leakFound = $true
+                }
+            }
+        }
+    }
 }
 
 if (-not $leakFound) {
-    Write-Host "  PASS: Zero private paths, usernames, or IP leaks detected" -ForegroundColor Green
+    Write-Host "  PASS: Zero private paths, usernames, IPs, or local denylist leaks detected" -ForegroundColor Green
 } else {
     $Passed = $false
 }

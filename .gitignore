@@ -51,3 +51,9 @@ Community-Solution/
 
 # Local planning notes
 implementation_plan*
+
+# Local-only launcher list, private scripts, and private hook denylist
+AllScripts/StartupScript.txt
+AllScripts/*.local.ahk
+AllScripts/LocalScripts/
+.githooks/private-patterns.local

@@ -27,3 +27,20 @@ jobs:
             exit 1
           fi
           echo "No hardcoded per-user Windows paths found."
+
+      - name: Block tracked local-only files and numeric Tailscale IPs
+        shell: bash
+        run: |
+          LOCAL_FILES=$(git ls-files | grep -E '^(AllScripts/StartupScript\.txt|AllScripts/LocalScripts/|\.githooks/private-patterns\.local$)|\.local\.ahk$' || true)
+          if [ -n "$LOCAL_FILES" ]; then
+            echo "Found local-only file(s) tracked in repository:"
+            echo "$LOCAL_FILES"
+            exit 1
+          fi
+          IP_MATCHES=$(grep -rIlE '100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}' . --exclude-dir=.git || true)
+          if [ -n "$IP_MATCHES" ]; then
+            echo "Found numeric Tailscale CGNAT IP address(es) in tracked file(s):"
+            echo "$IP_MATCHES"
+            exit 1
+          fi
+          echo "No tracked local-only files or numeric Tailscale IPs found."

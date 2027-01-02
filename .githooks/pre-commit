@@ -13,14 +13,23 @@ if [ -z "$STAGED_FILES" ]; then
     exit 0
 fi
 
-# --- 1. Hard block: the 3 gitignored real-config files must never be staged ---
-REAL_CONFIG_FILES="AllScripts/LocalPaths.ahk AllScripts/PersonalKeywords.ahk AllScripts/PowerShell/ssd_config.json"
+# --- 1. Hard block: gitignored local-config and local-only files must never be staged ---
+REAL_CONFIG_FILES="AllScripts/LocalPaths.ahk AllScripts/PersonalKeywords.ahk AllScripts/PowerShell/ssd_config.json AllScripts/StartupScript.txt .githooks/private-patterns.local"
 for f in $REAL_CONFIG_FILES; do
     if echo "$STAGED_FILES" | grep -qxF "$f"; then
-        echo "BLOCKED: '$f' is a gitignored local-config file and must never be committed." >&2
+        echo "BLOCKED: '$f' is a gitignored local-only file and must never be committed." >&2
         echo "If this was staged with 'git add -f' intentionally, use 'git commit --no-verify'." >&2
         exit 1
     fi
+done
+
+for f in $STAGED_FILES; do
+    case "$f" in
+        *.local.ahk|AllScripts/LocalScripts/*)
+            echo "BLOCKED: '$f' matches a local-only script pattern and must never be committed." >&2
+            exit 1
+            ;;
+    esac
 done
 
 # --- 2. Hard block: personal path/identity strings in any OTHER staged file ---
@@ -52,7 +61,37 @@ for f in $STAGED_FILES; do
         echo "BLOCKED: staged file '$f' contains a hardcoded C:\\Users\\<name>\\ path." >&2
         LEAK_FOUND=1
     fi
+
+    if echo "$CONTENT" | grep -qE '100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}'; then
+        echo "BLOCKED: staged file '$f' contains a numeric Tailscale CGNAT IP address." >&2
+        LEAK_FOUND=1
+    fi
 done
+
+# --- 2b. Optional local-only denylist for private filenames and content ---
+LOCAL_DENYLIST=".githooks/private-patterns.local"
+if [ -f "$LOCAL_DENYLIST" ]; then
+    DENY_TMP=$(mktemp 2>/dev/null || echo "/tmp/deny_pats_$$")
+    tr -d '\r' < "$LOCAL_DENYLIST" | grep -vE '^[[:space:]]*(#|$)' > "$DENY_TMP"
+    if [ -s "$DENY_TMP" ]; then
+        for f in $STAGED_FILES; do
+            if printf '%s\n' "$f" | grep -qiE -f "$DENY_TMP"; then
+                echo "BLOCKED: staged filename '$f' matches local private denylist." >&2
+                LEAK_FOUND=1
+            fi
+            case "$f" in
+                *.exe|*.ico|*.png|*.jpg|*.jpeg|*.chm|*.zip|*.gz|*.pdf)
+                    continue
+                    ;;
+            esac
+            if git show ":$f" 2>/dev/null | grep -qiE -f "$DENY_TMP"; then
+                echo "BLOCKED: staged content in '$f' matches local private denylist." >&2
+                LEAK_FOUND=1
+            fi
+        done
+    fi
+    rm -f "$DENY_TMP"
+fi
 
 if [ "$LEAK_FOUND" -eq 1 ]; then
     echo "" >&2

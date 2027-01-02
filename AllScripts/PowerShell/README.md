@@ -185,6 +185,8 @@ sudo service smbd restart
 | `SilentLauncher.cs`           | C# Source       | Source code for `run_silent.exe` preserving raw command line quotes.                                             |
 | `ARCH_AND_GOTCHAS.md`         | Architecture    | Deep-dive documentation on UASP SCSI, kernel SMB hangs, UTF-16LE, Hyper-V faults, and safe eject.                |
 
+> **Silent Scheduled Tasks Tip (Windows 11):** When Default Terminal is set to Windows Terminal (`HKCU:\Console\%%Startup`), Task Scheduler jobs calling bare `powershell.exe -WindowStyle Hidden` still flash a console window briefly. Copy `run_silent.exe` beside external task scripts to wrap `powershell.exe`, and use `pythonw.exe` (with stdout writes guarded against `None`) for background Python tasks. See `ARCH_AND_GOTCHAS.md` Gotcha 9.
+
 ---
 
 ## Reliability & Self-Healing Features

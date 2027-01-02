@@ -21,11 +21,19 @@ Getting the fleet running on a new machine requires a few one-time manual config
 4. **Enable Git Leak & Quality Protection (Recommended for Git Clones)**:
    - Run `git config core.hooksPath .githooks` in your terminal.
    - Activates `.githooks/pre-commit`, which automatically:
-     - Prevents committing personal usernames, computer names, or private configuration files into public git history.
+     - Blocks committing personal usernames, computer names, hardcoded per-user Windows profile paths, numeric Tailscale CGNAT IPs (placeholders like `100.x.y.z` stay allowed), and local-only files (`LocalPaths.ahk`, `PersonalKeywords.ahk`, `ssd_config.json`, `AllScripts/StartupScript.txt`, `AllScripts/*.local.ahk`, `AllScripts/LocalScripts/`, and `.githooks/private-patterns.local`).
+     - Optionally loads `.githooks/private-patterns.local` (gitignored, one case-insensitive regex per line, `#` comments ignored) to block private filenames and text locally without advertising them in tracked files.
      - Enforces clean code comments and documentation by running `python scripts/clean_dashes.py --check` (blocks em-dashes and comment double-hyphens). Auto-repair anytime using `python scripts/clean_dashes.py --staged`.
-5. **Optional: Linux ext4 Backup SSD Engine**:
+   - Before pushing, run `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\verify_github_ready.ps1`. It verifies `core.hooksPath`, syntax-checks modified `.ahk` files, runs the watchdog test suite, checks punctuation, scans only added diff lines plus untracked non-ignored files (including optional `.githooks/private-patterns.local`), and dry-run compiles both binaries.
+   - `.github/workflows/no-local-path-leak.yml` adds a server-side check blocking hardcoded per-user Windows profile paths, numeric Tailscale IPs, and tracked local-only files.
+5. **Optional: Local-Only Fleet Scripts (`AllScripts/StartupScript.txt`)**:
+   - Keep `AllScripts/LocalPaths.ahk` strictly for configuration variables. Because multiple fleet scripts `#Include` it directly, GUI or tray-menu code placed there would run in every script.
+   - Place private standalone scripts in `AllScripts/*.local.ahk` or `AllScripts/LocalScripts/` (both gitignored) and load them via gitignored `AllScripts/StartupScript.txt`.
+   - Keep `StartupScript.txt` as UTF-8 without BOM, one exact entry per line (for example `.\my_tool.local.ahk /v2`), with no comment lines and no trailing blank lines because `StartupScript.ahk` reads lines verbatim.
+   - If you remove a script's only `PublishTrayMenuManifest` call, delete its stale `%TEMP%\ahk_traymenu_<ScriptName>.txt` file before reloading.
+6. **Optional: Linux ext4 Backup SSD Engine**:
    - If using external ext4 backup SSDs via WSL2: Copy `AllScripts/PowerShell/ssd_config.json.example` -> `AllScripts/PowerShell/ssd_config.json` (gitignored) and customize your drive letter, disk model, and WSL distro.
-6. **Configure Editor Workspace Settings (VS Code / Antigravity IDE)**:
+7. **Configure Editor Workspace Settings (VS Code / Antigravity IDE)**:
    - Ensure `.vscode/settings.json` contains `AHK++.v2.workingDirectories` and `AutoHotkey2.workingDirectories` mapping `["AllScripts"]` so the language server resolves `%A_ScriptDir%` correctly.
 
 ### 2. Automated 1-Click Build & Auto-Start

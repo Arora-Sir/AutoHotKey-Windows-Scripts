@@ -37,8 +37,8 @@ The fleet runs under AutoHotkey v2.0. Every script starts with `#Requires AutoHo
 
 - **Fleet Health**: All 13 AHK and PowerShell background processes are verified live and stable with elevated integrity (`RunLevel Highest`) to hook elevated IDEs and consoles.
 - **Master Tray Reflection**: Scripts publish custom menus via `PublishTrayMenuManifest`. `StartupScript.ahk` reflects them under separate submenus.
-- **Git Hook Quality Gate**: `.githooks/pre-commit` enforces 3 checks (private path leak prevention, prohibited file staging, and language-aware dash linting via `scripts/clean_dashes.py`).
-- **Developer Tooling**: `scripts/clean_dashes.py` scans for prohibited punctuation. `scripts/verify_github_ready.ps1` runs pre-flight syntax, test suite, leak audits, and compilation checks before pushing.
+- **Git Hook Quality Gate**: `.githooks/pre-commit` enforces private path/identity/numeric Tailscale CGNAT IP checks, blocks local-only files (`LocalPaths.ahk`, `PersonalKeywords.ahk`, `ssd_config.json`, `AllScripts/StartupScript.txt`, `*.local.ahk`, `AllScripts/LocalScripts/`, `.githooks/private-patterns.local`), supports an optional local CRLF-stripped case-insensitive denylist (`.githooks/private-patterns.local`), and runs dash linting via `scripts/clean_dashes.py`. `.github/workflows/no-local-path-leak.yml` backs up the generic path, IP, and local-only file checks on GitHub.
+- **Developer Tooling**: `scripts/clean_dashes.py` scans for prohibited punctuation. `scripts/verify_github_ready.ps1` verifies `core.hooksPath`, syntax, test suite, added-line diff and untracked non-ignored file leak audits (including optional local denylist), and compilation before pushing.
 
 ---
 

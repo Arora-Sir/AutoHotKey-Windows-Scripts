@@ -108,6 +108,7 @@ This document is the engineering reference for the ext4 external SSD automation 
      - Extracts the raw target command from `Environment.CommandLine` (preserving quotes, spaces, and arguments exactly as passed, bypassing CLR argument stripping).
      - Launches `powershell.exe` via `ProcessStartInfo` with `CreateNoWindow = true` (`CREATE_NO_WINDOW = 0x08000000`), `UseShellExecute = false`, and `WindowStyle = ProcessWindowStyle.Hidden`.
      - Because no console window is ever created, there is no window blip, no DWM notification, and no focus theft to begin with.
+     - Note for Windows 11 Default Terminal (`HKCU:\Console\%%Startup`): even repeating `-WindowStyle Hidden` tasks that invoke bare `powershell.exe` flash Windows Terminal briefly on every tick, so copy `run_silent.exe` beside any external task script as well. For background Python tasks that require no console output, use `pythonw.exe` (with stdout writes guarded against `None`) instead of `python.exe`.
   2. **Replacement of `Start-Job` with `Invoke-SilentProcess`**:
      - Converted `Start-Job` in `unmount_wsl_ssd.ps1` to direct `System.Diagnostics.Process` with `CreateNoWindow = true` and precise millisecond timeout watchdog.
   3. **Deferred Explorer Opening**:
