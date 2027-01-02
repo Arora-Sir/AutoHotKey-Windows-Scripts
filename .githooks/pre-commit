@@ -180,10 +180,9 @@ check_sync() {
 }
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
-# Note: intentionally plain -E (POSIX extended regex, no lookahead - not portable across grep implementations either way).
-# Matches the leading identifier only; good enough for a non-blocking drift warning, not a strict parser.
-check_sync "$REPO_ROOT/AllScripts/LocalPaths.ahk" "$REPO_ROOT/AllScripts/LocalPaths.ahk.example" '^[A-Za-z_][A-Za-z0-9_]*'
-check_sync "$REPO_ROOT/AllScripts/PersonalKeywords.ahk" "$REPO_ROOT/AllScripts/PersonalKeywords.ahk.example" '^[A-Za-z_][A-Za-z0-9_]*'
+# Match top-level UPPER_SNAKE_CASE := config assignments only, skipping keywords and local helper vars.
+check_sync "$REPO_ROOT/AllScripts/LocalPaths.ahk" "$REPO_ROOT/AllScripts/LocalPaths.ahk.example" '^[A-Z][A-Z0-9_]*[[:space:]]*:=' "sed 's/[[:space:]]*:=\$//'"
+check_sync "$REPO_ROOT/AllScripts/PersonalKeywords.ahk" "$REPO_ROOT/AllScripts/PersonalKeywords.ahk.example" '^[A-Z][A-Z0-9_]*[[:space:]]*:=' "sed 's/[[:space:]]*:=\$//'"
 check_sync "$REPO_ROOT/AllScripts/PowerShell/ssd_config.json" "$REPO_ROOT/AllScripts/PowerShell/ssd_config.json.example" '"[A-Za-z_][A-Za-z0-9_]*"[[:space:]]*:' "sed 's/[[:space:]]*:\$//'"
 
 exit 0
